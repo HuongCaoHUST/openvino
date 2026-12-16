@@ -7,7 +7,10 @@
 #include <gst/video/video.h>
 
 #include <algorithm>
+#include <cmath>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <mutex>
 #include <new>
@@ -17,9 +20,16 @@
 #include <vector>
 
 #include "gstyolov8.h"
+#include "ocsort_tracker.hpp"
 
 class AsyncInferWorker {
 public:
+    struct Result {
+        std::vector<Detection> detections;
+        double timestamp = 0.0;
+        uint64_t sequence = 0;
+    };
+
     explicit AsyncInferWorker(YoloDetector* detector) : detector_(detector) {}
 
     ~AsyncInferWorker() {
@@ -49,7 +59,8 @@ public:
             thread_.join();
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        detections_.clear();
+        latest_ = Result{};
+        fetched_sequence_ = 0;
         pending_ = cv::Mat();
     }
 
@@ -57,22 +68,39 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         has_pending_ = false;
         pending_ = cv::Mat();
-        detections_.clear();
+        latest_ = Result{};
+        fetched_sequence_ = 0;
     }
 
-    void submit(const cv::Mat& frame) {
+    void submit(const cv::Mat& frame, double timestamp) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!running_ || busy_ || has_pending_) {
+        if (!running_) {
             return;
         }
         pending_ = frame.clone();
+        pending_timestamp_ = timestamp;
         has_pending_ = true;
         cv_.notify_one();
     }
 
+    bool fetchLatest(Result& out) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (latest_.sequence == 0 || latest_.sequence == fetched_sequence_) {
+            return false;
+        }
+        out = latest_;
+        fetched_sequence_ = latest_.sequence;
+        return true;
+    }
+
     std::vector<Detection> detections() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return detections_;
+        return latest_.detections;
+    }
+
+    uint64_t completedCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return completed_count_;
     }
 
 private:
@@ -84,8 +112,9 @@ private:
                 break;
             }
             cv::Mat frame = std::move(pending_);
+            const double timestamp = pending_timestamp_;
             has_pending_ = false;
-            busy_ = true;
+            pending_ = cv::Mat();
             lock.unlock();
 
             std::vector<Detection> result;
@@ -97,11 +126,12 @@ private:
 
             lock.lock();
             if (!running_) {
-                busy_ = false;
                 break;
             }
-            detections_ = std::move(result);
-            busy_ = false;
+            latest_.detections = std::move(result);
+            latest_.timestamp = timestamp;
+            completed_count_ += 1;
+            latest_.sequence = completed_count_;
         }
     }
 
@@ -110,10 +140,12 @@ private:
     std::condition_variable cv_;
     std::thread thread_;
     bool running_ = false;
-    bool busy_ = false;
     bool has_pending_ = false;
     cv::Mat pending_;
-    std::vector<Detection> detections_;
+    double pending_timestamp_ = 0.0;
+    Result latest_;
+    uint64_t completed_count_ = 0;
+    uint64_t fetched_sequence_ = 0;
 };
 
 GST_DEBUG_CATEGORY_STATIC(gst_yolov8_debug);
@@ -129,6 +161,9 @@ enum {
     PROP_DRAW,
     PROP_SHOW_FPS,
     PROP_ASYNC_INFER,
+    PROP_TRACK,
+    PROP_INFER_INTERVAL,
+    PROP_SHOW_STATS,
 };
 
 static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE(
@@ -249,6 +284,35 @@ static void gst_yolov8_class_init(GstYolov8Class* klass) {
             "Run inference on the latest frame in a worker thread so preview keeps source FPS",
             FALSE,
             static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+    g_object_class_install_property(
+        gobject_class,
+        PROP_TRACK,
+        g_param_spec_boolean(
+            "track",
+            "Track",
+            "Track detections with OC-SORT and interpolate boxes between detections",
+            FALSE,
+            static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+    g_object_class_install_property(
+        gobject_class,
+        PROP_INFER_INTERVAL,
+        g_param_spec_int(
+            "infer-interval",
+            "Inference interval",
+            "Run inference every N frames when async-infer is enabled",
+            1,
+            1000,
+            1,
+            static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+    g_object_class_install_property(
+        gobject_class,
+        PROP_SHOW_STATS,
+        g_param_spec_boolean(
+            "show-stats",
+            "Show stats",
+            "Print 5-second AI real/compensated/display FPS statistics",
+            TRUE,
+            static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
     gst_element_class_set_details_simple(
         gstelement_class,
@@ -279,12 +343,24 @@ static void gst_yolov8_init(GstYolov8* self) {
     self->draw = TRUE;
     self->show_fps = TRUE;
     self->async_infer = FALSE;
+    self->track = FALSE;
+    self->infer_interval = 1;
+    self->show_stats = TRUE;
     gst_video_info_init(&self->info);
     self->detector = nullptr;
     self->worker = nullptr;
+    self->tracker = nullptr;
     self->last_frame_us = 0;
     self->fps = 0.0;
     self->has_last_frame = FALSE;
+    self->last_timestamp = -1.0;
+    self->fallback_time = 0.0;
+    self->frame_count = 0;
+    self->stats_window_start_us = 0;
+    self->stats_display_frames = 0;
+    self->stats_compensated_frames = 0;
+    self->stats_real_ai_frames = 0;
+    self->last_worker_completed = 0;
 
     gst_base_transform_set_in_place(GST_BASE_TRANSFORM(self), TRUE);
 }
@@ -293,6 +369,8 @@ static void gst_yolov8_finalize(GObject* object) {
     GstYolov8* self = GST_YOLOV8(object);
     delete self->worker;
     self->worker = nullptr;
+    delete self->tracker;
+    self->tracker = nullptr;
     delete self->detector;
     self->detector = nullptr;
     g_free(self->model_path);
@@ -335,6 +413,15 @@ static void gst_yolov8_set_property(GObject* object,
         case PROP_ASYNC_INFER:
             self->async_infer = g_value_get_boolean(value);
             break;
+        case PROP_TRACK:
+            self->track = g_value_get_boolean(value);
+            break;
+        case PROP_INFER_INTERVAL:
+            self->infer_interval = g_value_get_int(value);
+            break;
+        case PROP_SHOW_STATS:
+            self->show_stats = g_value_get_boolean(value);
+            break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
             break;
@@ -372,6 +459,15 @@ static void gst_yolov8_get_property(GObject* object,
         case PROP_ASYNC_INFER:
             g_value_set_boolean(value, self->async_infer);
             break;
+        case PROP_TRACK:
+            g_value_set_boolean(value, self->track);
+            break;
+        case PROP_INFER_INTERVAL:
+            g_value_set_int(value, self->infer_interval);
+            break;
+        case PROP_SHOW_STATS:
+            g_value_set_boolean(value, self->show_stats);
+            break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
             break;
@@ -383,6 +479,8 @@ static gboolean gst_yolov8_start(GstBaseTransform* base) {
 
     delete self->worker;
     self->worker = nullptr;
+    delete self->tracker;
+    self->tracker = nullptr;
     delete self->detector;
     self->detector = nullptr;
 
@@ -413,7 +511,18 @@ static gboolean gst_yolov8_start(GstBaseTransform* base) {
     self->last_frame_us = 0;
     self->fps = 0.0;
     self->has_last_frame = FALSE;
+    self->last_timestamp = -1.0;
+    self->fallback_time = 0.0;
+    self->frame_count = 0;
+    self->stats_window_start_us = 0;
+    self->stats_display_frames = 0;
+    self->stats_compensated_frames = 0;
+    self->stats_real_ai_frames = 0;
+    self->last_worker_completed = 0;
 
+    if (self->track) {
+        self->tracker = new OcSortTracker();
+    }
     if (self->async_infer) {
         self->worker = new AsyncInferWorker(self->detector);
         self->worker->start();
@@ -427,6 +536,8 @@ static gboolean gst_yolov8_stop(GstBaseTransform* base) {
     GstYolov8* self = GST_YOLOV8(base);
     delete self->worker;
     self->worker = nullptr;
+    delete self->tracker;
+    self->tracker = nullptr;
     delete self->detector;
     self->detector = nullptr;
     return TRUE;
@@ -441,9 +552,15 @@ static gboolean gst_yolov8_set_caps(GstBaseTransform* base,
         GST_ERROR_OBJECT(self, "Failed to parse input caps");
         return FALSE;
     }
+    if (self->tracker != nullptr) {
+        self->tracker->reset();
+    }
     if (self->worker != nullptr) {
         self->worker->reset();
+        self->last_worker_completed = self->worker->completedCount();
     }
+    self->last_timestamp = -1.0;
+    self->fallback_time = 0.0;
     return TRUE;
 }
 
@@ -466,10 +583,56 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
                   GST_VIDEO_FRAME_PLANE_DATA(&frame, 0),
                   static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0)));
 
+    double timestamp = 0.0;
+    const GstClockTime pts = GST_BUFFER_PTS(buf);
+    if (GST_CLOCK_TIME_IS_VALID(pts)) {
+        timestamp = static_cast<double>(pts) / static_cast<double>(GST_SECOND);
+    } else {
+        const gint fps_n = GST_VIDEO_INFO_FPS_N(&self->info);
+        const gint fps_d = GST_VIDEO_INFO_FPS_D(&self->info);
+        const double fps = (fps_n > 0 && fps_d > 0) ? static_cast<double>(fps_n) / fps_d : 30.0;
+        timestamp = self->fallback_time;
+        self->fallback_time += 1.0 / fps;
+    }
+
+    if (self->last_timestamp >= 0.0 && timestamp + 0.25 < self->last_timestamp) {
+        if (self->tracker != nullptr) {
+            self->tracker->reset();
+        }
+        if (self->worker != nullptr) {
+            self->worker->reset();
+            self->last_worker_completed = self->worker->completedCount();
+        }
+    }
+    self->last_timestamp = timestamp;
+    self->frame_count += 1;
+    self->stats_display_frames += 1;
+
     std::vector<Detection> detections;
+    std::vector<TrackedObject> tracked;
+
     if (self->worker != nullptr) {
-        self->worker->submit(image);
-        detections = self->worker->detections();
+        const gint interval = std::max(1, self->infer_interval);
+        if (self->frame_count % static_cast<guint64>(interval) == 0) {
+            self->worker->submit(image, timestamp);
+        }
+
+        AsyncInferWorker::Result latest;
+        if (self->worker->fetchLatest(latest) && self->tracker != nullptr) {
+            self->tracker->update(latest.detections, latest.timestamp);
+        }
+
+        const uint64_t completed = self->worker->completedCount();
+        if (completed >= self->last_worker_completed) {
+            self->stats_real_ai_frames += completed - self->last_worker_completed;
+        }
+        self->last_worker_completed = completed;
+
+        if (self->tracker != nullptr) {
+            tracked = self->tracker->predict(timestamp);
+        } else {
+            detections = self->worker->detections();
+        }
     } else {
         try {
             detections = self->detector->detect(image);
@@ -478,6 +641,15 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
             gst_video_frame_unmap(&frame);
             return GST_FLOW_ERROR;
         }
+        self->stats_real_ai_frames += 1;
+        if (self->tracker != nullptr) {
+            self->tracker->update(detections, timestamp);
+            tracked = self->tracker->predict(timestamp);
+        }
+    }
+
+    if (self->tracker != nullptr && !tracked.empty()) {
+        self->stats_compensated_frames += 1;
     }
 
     const gint64 now_us = g_get_monotonic_time();
@@ -492,12 +664,32 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
     self->has_last_frame = TRUE;
 
     if (self->draw) {
-        for (const Detection& det : detections) {
-            const std::string label = self->detector->labelFor(det.class_id) + " " +
-                                      cv::format("%.2f", det.conf);
-            cv::rectangle(image, det.box, {0, 255, 0}, 2);
-            cv::putText(image, label, {det.box.x, std::max(det.box.y - 5, 10)},
-                        cv::FONT_HERSHEY_SIMPLEX, 0.6, {0, 255, 0}, 2);
+        if (self->tracker != nullptr) {
+            for (const TrackedObject& object : tracked) {
+                cv::Rect box(cvRound(object.box.x),
+                             cvRound(object.box.y),
+                             cvRound(object.box.width),
+                             cvRound(object.box.height));
+                box &= cv::Rect(0, 0, image.cols, image.rows);
+                if (box.area() <= 0) {
+                    continue;
+                }
+                const cv::Scalar color(0, 255, 0);
+                const std::string label = self->detector->labelFor(object.class_id) + " #" +
+                                          std::to_string(object.track_id) + " " +
+                                          cv::format("%.2f", object.conf);
+                cv::rectangle(image, box, color, 2);
+                cv::putText(image, label, {box.x, std::max(box.y - 5, 10)},
+                            cv::FONT_HERSHEY_SIMPLEX, 0.6, color, 2);
+            }
+        } else {
+            for (const Detection& det : detections) {
+                const std::string label = self->detector->labelFor(det.class_id) + " " +
+                                          cv::format("%.2f", det.conf);
+                cv::rectangle(image, det.box, {0, 255, 0}, 2);
+                cv::putText(image, label, {det.box.x, std::max(det.box.y - 5, 10)},
+                            cv::FONT_HERSHEY_SIMPLEX, 0.6, {0, 255, 0}, 2);
+            }
         }
     }
 
@@ -518,6 +710,24 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
                     0.7,
                     {0, 255, 255},
                     2);
+    }
+
+    if (self->show_stats) {
+        if (self->stats_window_start_us == 0) {
+            self->stats_window_start_us = now_us;
+        }
+        const double elapsed = (now_us - self->stats_window_start_us) / 1e6;
+        if (elapsed >= 5.0) {
+            std::printf("AI real: %.1f fps | AI compensated: %.1f fps | Display: %.1f fps\n",
+                        self->stats_real_ai_frames / elapsed,
+                        self->stats_compensated_frames / elapsed,
+                        self->stats_display_frames / elapsed);
+            std::fflush(stdout);
+            self->stats_window_start_us = now_us;
+            self->stats_display_frames = 0;
+            self->stats_compensated_frames = 0;
+            self->stats_real_ai_frames = 0;
+        }
     }
 
     gst_video_frame_unmap(&frame);

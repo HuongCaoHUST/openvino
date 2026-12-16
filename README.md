@@ -76,7 +76,7 @@ Class names are loaded from `labels.txt` (80 COCO classes, one per line) in the 
 
 ## Quick run script
 
-Run with default settings (Wayland output, GPU, `sync=true`, FPS overlay on `004.mp4`):
+Run with default settings (Wayland output, CPU, `sync=true`, FPS overlay + OC-SORT tracking + 5-second stats on `004.mp4`):
 
 ```bash
 ./run_pipeline
@@ -118,9 +118,21 @@ GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
   ! videoconvert ! jpegenc ! filesink location=gst_result.jpg
 ```
 
-Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `nms-thres`, `draw`, `show-fps`, `async-infer`.
+Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `nms-thres`, `draw`, `show-fps`, `async-infer`, `track`, `infer-interval`, `show-stats`.
 
 With `async-infer=true`, inference runs in a worker thread on the latest frame while frames pass through immediately; if inference is slower than the source (for example `device=CPU`), the video still renders at the source FPS (30 FPS) and bounding boxes update at the inference rate. Default is `async-infer=false` (synchronous, useful for benchmarks).
+
+With `track=true`, a lightweight OC-SORT tracker (7-state Kalman filter + observation-centric momentum/recovery) keeps track IDs and predictively interpolates boxes between inference results. With `infer-interval=N` (async mode), inference runs every N frames (e.g., `infer-interval=8` simulates ~4 FPS inference at 30 FPS video). With `show-stats=true`, the element prints every 5 seconds:
+
+```text
+AI real: 22.4 fps | AI compensated: 30.0 fps | Display: 30.0 fps
+```
+
+- `AI real`: actual completed inference results per second.
+- `AI compensated`: display frames per second that have tracker-output boxes (including interpolated/coasted boxes).
+- `Display`: video frames per second through the element.
+
+Measured on CPU full HD (`004.mp4`, `async-infer=true`, `track=true`, `sync=true`): AI real ~22.4 FPS, AI compensated ~30.0 FPS, Display ~30.0 FPS. Simulating 3–4 FPS with `infer-interval=8`: AI real ~3.8 FPS, AI compensated ~30.0 FPS, Display ~30.0 FPS. Tracked boxes are drawn in green with `#ID` labels.
 
 ### Video example
 

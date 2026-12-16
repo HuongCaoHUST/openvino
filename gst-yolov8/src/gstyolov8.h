@@ -8,6 +8,7 @@
 #include "yolo_detector.hpp"
 
 class AsyncInferWorker;
+class OcSortTracker;
 
 G_BEGIN_DECLS
 
@@ -25,13 +26,25 @@ struct _GstYolov8 {
     gboolean draw;
     gboolean show_fps;
     gboolean async_infer;
+    gboolean track;
+    gint infer_interval;
+    gboolean show_stats;
 
     GstVideoInfo info;
     YoloDetector* detector;
     AsyncInferWorker* worker;
+    OcSortTracker* tracker;
     gint64 last_frame_us;
     gdouble fps;
     gboolean has_last_frame;
+    double last_timestamp;
+    double fallback_time;
+    guint64 frame_count;
+    gint64 stats_window_start_us;
+    guint64 stats_display_frames;
+    guint64 stats_compensated_frames;
+    guint64 stats_real_ai_frames;
+    guint64 last_worker_completed;
 };
 
 G_END_DECLS

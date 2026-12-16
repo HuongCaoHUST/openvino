@@ -8,7 +8,7 @@ if [[ $# -gt 1 ]]; then
     exit 1
 fi
 
-INPUT="${1:-$PROJECT_DIR/004.mp4}"
+INPUT="${1:-$PROJECT_DIR/003.mp4}"
 if [[ ! -f "$INPUT" ]]; then
     echo "Input video not found: $INPUT" >&2
     exit 1
@@ -45,11 +45,13 @@ exec "$GST_LAUNCH" -q \
     ! yolov8 \
         model-path="$PROJECT_DIR/yolov8n_openvino_model/yolov8n.xml" \
         labels-path="$PROJECT_DIR/labels.txt" \
-        device=GPU \
+        device=CPU \
         conf-thres=0.25 \
         nms-thres=0.45 \
         draw=true \
         show-fps=true \
         async-infer=true \
+        track=true \
+        show-stats=true \
     ! videoconvert \
     ! waylandsink sync=true

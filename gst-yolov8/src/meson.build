@@ -12,6 +12,7 @@ configure_file(output : 'config.h', configuration : cdata)
 plugin_sources = [
   'gstyolov8.cpp',
   '../../yolo_detector.cpp',
+  '../../ocsort_tracker.cpp',
 ]
 
 gst_yolov8 = shared_library('gstyolov8',

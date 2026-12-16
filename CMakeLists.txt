@@ -11,6 +11,6 @@ endif()
 find_package(OpenVINO REQUIRED COMPONENTS Runtime)
 find_package(OpenCV REQUIRED)
 
-add_executable(yolo_ov main.cpp)
+add_executable(yolo_ov main.cpp yolo_detector.cpp)
 target_include_directories(yolo_ov PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(yolo_ov PRIVATE openvino::runtime ${OpenCV_LIBS})

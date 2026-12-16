@@ -73,3 +73,54 @@ Example:
 ```
 
 Class names are loaded from `labels.txt` (80 COCO classes, one per line) in the working directory.
+
+## GStreamer element
+
+The plugin in `gst-yolov8/` is based on the GStreamer `gst-template` (`GstBaseTransform`).
+
+### Build
+
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+meson setup gst-yolov8/build gst-yolov8
+meson compile -C gst-yolov8/build
+```
+
+### Inspect
+
+```bash
+GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-inspect-1.0 yolov8
+```
+
+Use `/usr/bin/gst-inspect-1.0` and `/usr/bin/gst-launch-1.0` if a different GStreamer version is earlier in `PATH`.
+
+### Run
+
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
+  filesrc location=test.jpg ! jpegdec ! videoconvert ! video/x-raw,format=BGR \
+  ! yolov8 model-path=yolov8n_openvino_model/yolov8n.xml labels-path=labels.txt device=CPU \
+  ! videoconvert ! jpegenc ! filesink location=gst_result.jpg
+```
+
+Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `nms-thres`, `draw`.
+
+### Video example
+
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
+  filesrc location=004.mp4 ! qtdemux ! h264parse ! avdec_h264 \
+  ! videoconvert ! video/x-raw,format=BGR \
+  ! yolov8 model-path=yolov8n_openvino_model/yolov8n.xml labels-path=labels.txt device=CPU \
+  ! videoconvert ! video/x-raw,format=I420 \
+  ! x264enc speed-preset=veryfast bitrate=8000 \
+  ! h264parse ! mp4mux ! filesink location=004_out.mp4
+```
+
+To view the result live instead of writing a file, replace the encoder and sink with:
+
+```text
+! videoconvert ! autovideosink
+```

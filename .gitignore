@@ -5,3 +5,6 @@ result.jpg
 *.tgz
 openvino_toolkit_*/
 .vscode/
+gst-yolov8/build/
+
+004_out.mp4

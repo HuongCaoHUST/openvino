@@ -88,6 +88,32 @@ Optionally pass another video file:
 ./run_pipeline bench/004_720p.mp4
 ```
 
+### GstShark debug
+
+Run with GstShark tracing enabled (writes CTF trace files and a readable trace log under `gstshark_logs/<timestamp>/`):
+
+```bash
+./run_gstshark
+./run_gstshark bench/004_720p.mp4
+```
+
+Or use the environment toggle with `run_pipeline`:
+
+```bash
+GSTSHARK=1 ./run_pipeline
+```
+
+Default tracers: `cpuusage;proctime;framerate;interlatency;scheduletime;queuelevel`. Override them if needed, for example:
+
+```bash
+GST_TRACERS="cpuusage;proctime;framerate" ./run_gstshark
+```
+
+Outputs in `gstshark_logs/<timestamp>/`:
+- `datastream`, `metadata`: CTF files for GstShark tools / `babeltrace` / `gstshark-plot`.
+- `gst_trace.log`: human-readable GStreamer tracer log (`proctime`, `cpuusage`, `framerate`, ...).
+- The element's own `AI real / AI compensated / Display` stats are still printed to stdout.
+
 ## GStreamer element
 
 The plugin in `gst-yolov8/` is based on the GStreamer `gst-template` (`GstBaseTransform`).

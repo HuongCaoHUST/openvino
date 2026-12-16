@@ -8,7 +8,7 @@ if [[ $# -gt 1 ]]; then
     exit 1
 fi
 
-INPUT="${1:-$PROJECT_DIR/003.mp4}"
+INPUT="${1:-$PROJECT_DIR/004.mp4}"
 if [[ ! -f "$INPUT" ]]; then
     echo "Input video not found: $INPUT" >&2
     exit 1
@@ -33,6 +33,17 @@ export GST_PLUGIN_PATH="$PLUGIN_DIR${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}"
 GST_LAUNCH="/usr/bin/gst-launch-1.0"
 if [[ ! -x "$GST_LAUNCH" ]]; then
     GST_LAUNCH="$(command -v gst-launch-1.0)"
+fi
+
+if [[ "${GSTSHARK:-0}" =~ ^(1|true|TRUE|yes|YES)$ ]]; then
+    SHARK_DIR="$PROJECT_DIR/gstshark_logs/$(date +%Y%m%d_%H%M%S)"
+    mkdir -p "$SHARK_DIR"
+    export GST_SHARK_LOCATION="$SHARK_DIR"
+    export GST_TRACERS="${GST_TRACERS:-cpuusage;proctime;framerate;interlatency;scheduletime;queuelevel}"
+    export GST_DEBUG="${GST_DEBUG:-GST_TRACER:7}"
+    export GST_DEBUG_FILE="$SHARK_DIR/gst_trace.log"
+    echo "[gstshark] logs: $SHARK_DIR"
+    echo "[gstshark] tracers: $GST_TRACERS"
 fi
 
 exec "$GST_LAUNCH" -q \

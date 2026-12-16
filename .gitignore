@@ -10,3 +10,4 @@ gst-yolov8/build/
 004_out.mp4
 bench/
 *_model
+gstshark_logs/

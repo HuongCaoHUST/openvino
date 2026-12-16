@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -42,17 +43,42 @@ static cv::Mat letterbox(const cv::Mat& src, int size, float& scale, int& pad_x,
     return out;
 }
 
+static bool parseFloat(const std::string& text, float& value) {
+    try {
+        size_t pos = 0;
+        const float parsed = std::stof(text, &pos);
+        if (pos != text.size()) {
+            return false;
+        }
+        value = parsed;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::cerr << "Usage: " << argv[0] << " <model.xml|onnx> <image> [device]\n";
+        std::cerr << "Usage: " << argv[0]
+                  << " <model.xml|onnx> <image> [device] [conf_thres] [nms_thres] [output]\n";
         return 1;
     }
 
     const std::string model_path = argv[1];
     const std::string image_path = argv[2];
     const std::string device = argc > 3 ? argv[3] : "CPU";
-    const float conf_thres = 0.25f;
-    const float nms_thres = 0.45f;
+    float conf_thres = 0.25f;
+    float nms_thres = 0.45f;
+    const std::string output_path = argc > 6 ? argv[6] : "result.jpg";
+
+    if (argc > 4 && (!parseFloat(argv[4], conf_thres) || conf_thres < 0.0f || conf_thres > 1.0f)) {
+        std::cerr << "Invalid conf_thres (expected a number in [0, 1])\n";
+        return 1;
+    }
+    if (argc > 5 && (!parseFloat(argv[5], nms_thres) || nms_thres < 0.0f || nms_thres > 1.0f)) {
+        std::cerr << "Invalid nms_thres (expected a number in [0, 1])\n";
+        return 1;
+    }
 
     const std::vector<std::string> labels = loadLabels("labels.txt");
     if (labels.empty()) {
@@ -153,7 +179,7 @@ int main(int argc, char** argv) {
                   << "]\n";
     }
 
-    cv::imwrite("result.jpg", img);
-    std::cout << "Saved result.jpg (" << keep.size() << " objects)\n";
+    cv::imwrite(output_path, img);
+    std::cout << "Saved " << output_path << " (" << keep.size() << " objects)\n";
     return 0;
 }

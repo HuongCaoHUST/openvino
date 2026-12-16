@@ -114,6 +114,23 @@ Outputs in `gstshark_logs/<timestamp>/`:
 - `gst_trace.log`: human-readable GStreamer tracer log (`proctime`, `cpuusage`, `framerate`, ...).
 - The element's own `AI real / AI compensated / Display` stats are still printed to stdout.
 
+### Visualize GstShark logs
+
+Use `gstshark_view.py` to parse `gst_trace.log` into terminal summary tables and PNG charts:
+
+```bash
+python3 gstshark_view.py                                  # latest log under gstshark_logs/
+python3 gstshark_view.py gstshark_logs/<timestamp>        # specific log folder
+python3 gstshark_view.py gstshark_logs/<timestamp> -o out # custom output folder
+```
+
+Generated files in `<log dir>/visualization/`:
+- `dashboard.png`: overview of proctime, CPU, framerate, interlatency
+- `proctime.png`, `proctime_timeline.png`
+- `framerate.png`, `cpuusage.png`
+- `interlatency.png`, `scheduletime.png`
+- `summary.txt`: text summary tables (avg/median/p95/max)
+
 ## GStreamer element
 
 The plugin in `gst-yolov8/` is based on the GStreamer `gst-template` (`GstBaseTransform`).

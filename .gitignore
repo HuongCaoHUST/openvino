@@ -2,4 +2,6 @@ build/
 result.jpg
 *.onnx
 *.pt
+*.tgz
+openvino_toolkit_*/
 .vscode/

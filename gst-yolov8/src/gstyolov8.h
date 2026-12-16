@@ -7,6 +7,8 @@
 
 #include "yolo_detector.hpp"
 
+class AsyncInferWorker;
+
 G_BEGIN_DECLS
 
 #define GST_TYPE_YOLOV8 (gst_yolov8_get_type())
@@ -22,9 +24,11 @@ struct _GstYolov8 {
     gfloat nms_thres;
     gboolean draw;
     gboolean show_fps;
+    gboolean async_infer;
 
     GstVideoInfo info;
     YoloDetector* detector;
+    AsyncInferWorker* worker;
     gint64 last_frame_us;
     gdouble fps;
     gboolean has_last_frame;

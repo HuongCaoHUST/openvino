@@ -118,7 +118,9 @@ GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
   ! videoconvert ! jpegenc ! filesink location=gst_result.jpg
 ```
 
-Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `nms-thres`, `draw`, `show-fps`.
+Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `nms-thres`, `draw`, `show-fps`, `async-infer`.
+
+With `async-infer=true`, inference runs in a worker thread on the latest frame while frames pass through immediately; if inference is slower than the source (for example `device=CPU`), the video still renders at the source FPS (30 FPS) and bounding boxes update at the inference rate. Default is `async-infer=false` (synchronous, useful for benchmarks).
 
 ### Video example
 
@@ -140,7 +142,7 @@ source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
 GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
   filesrc location=004.mp4 ! qtdemux name=demux demux.video_0 ! h264parse ! avdec_h264 \
   ! videoconvert ! video/x-raw,format=BGR \
-  ! yolov8 model-path=yolov8n_openvino_model/yolov8n.xml labels-path=labels.txt device=GPU conf-thres=0.25 nms-thres=0.45 draw=true show-fps=true \
+  ! yolov8 model-path=yolov8n_openvino_model/yolov8n.xml labels-path=labels.txt device=GPU conf-thres=0.25 nms-thres=0.45 draw=true show-fps=true async-infer=true \
   ! videoconvert ! waylandsink sync=true
 ```
 

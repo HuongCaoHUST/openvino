@@ -50,5 +50,6 @@ exec "$GST_LAUNCH" -q \
         nms-thres=0.45 \
         draw=true \
         show-fps=true \
+        async-infer=true \
     ! videoconvert \
     ! waylandsink sync=true

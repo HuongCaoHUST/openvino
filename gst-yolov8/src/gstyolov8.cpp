@@ -7,12 +7,114 @@
 #include <gst/video/video.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <exception>
+#include <mutex>
 #include <new>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "gstyolov8.h"
+
+class AsyncInferWorker {
+public:
+    explicit AsyncInferWorker(YoloDetector* detector) : detector_(detector) {}
+
+    ~AsyncInferWorker() {
+        stop();
+    }
+
+    void start() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (running_) {
+            return;
+        }
+        running_ = true;
+        thread_ = std::thread(&AsyncInferWorker::run, this);
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!running_) {
+                return;
+            }
+            running_ = false;
+            has_pending_ = false;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        detections_.clear();
+        pending_ = cv::Mat();
+    }
+
+    void reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        has_pending_ = false;
+        pending_ = cv::Mat();
+        detections_.clear();
+    }
+
+    void submit(const cv::Mat& frame) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_ || busy_ || has_pending_) {
+            return;
+        }
+        pending_ = frame.clone();
+        has_pending_ = true;
+        cv_.notify_one();
+    }
+
+    std::vector<Detection> detections() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return detections_;
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (running_) {
+            cv_.wait(lock, [this] { return !running_ || has_pending_; });
+            if (!running_) {
+                break;
+            }
+            cv::Mat frame = std::move(pending_);
+            has_pending_ = false;
+            busy_ = true;
+            lock.unlock();
+
+            std::vector<Detection> result;
+            try {
+                result = detector_->detect(frame);
+            } catch (const std::exception&) {
+                result.clear();
+            }
+
+            lock.lock();
+            if (!running_) {
+                busy_ = false;
+                break;
+            }
+            detections_ = std::move(result);
+            busy_ = false;
+        }
+    }
+
+    YoloDetector* detector_;
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    bool running_ = false;
+    bool busy_ = false;
+    bool has_pending_ = false;
+    cv::Mat pending_;
+    std::vector<Detection> detections_;
+};
 
 GST_DEBUG_CATEGORY_STATIC(gst_yolov8_debug);
 #define GST_CAT_DEFAULT gst_yolov8_debug
@@ -26,6 +128,7 @@ enum {
     PROP_NMS_THRES,
     PROP_DRAW,
     PROP_SHOW_FPS,
+    PROP_ASYNC_INFER,
 };
 
 static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE(
@@ -137,6 +240,15 @@ static void gst_yolov8_class_init(GstYolov8Class* klass) {
             "Draw the current processing FPS in the top-left corner",
             TRUE,
             static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+    g_object_class_install_property(
+        gobject_class,
+        PROP_ASYNC_INFER,
+        g_param_spec_boolean(
+            "async-infer",
+            "Async inference",
+            "Run inference on the latest frame in a worker thread so preview keeps source FPS",
+            FALSE,
+            static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
     gst_element_class_set_details_simple(
         gstelement_class,
@@ -166,8 +278,10 @@ static void gst_yolov8_init(GstYolov8* self) {
     self->nms_thres = 0.45f;
     self->draw = TRUE;
     self->show_fps = TRUE;
+    self->async_infer = FALSE;
     gst_video_info_init(&self->info);
     self->detector = nullptr;
+    self->worker = nullptr;
     self->last_frame_us = 0;
     self->fps = 0.0;
     self->has_last_frame = FALSE;
@@ -177,6 +291,8 @@ static void gst_yolov8_init(GstYolov8* self) {
 
 static void gst_yolov8_finalize(GObject* object) {
     GstYolov8* self = GST_YOLOV8(object);
+    delete self->worker;
+    self->worker = nullptr;
     delete self->detector;
     self->detector = nullptr;
     g_free(self->model_path);
@@ -216,6 +332,9 @@ static void gst_yolov8_set_property(GObject* object,
         case PROP_SHOW_FPS:
             self->show_fps = g_value_get_boolean(value);
             break;
+        case PROP_ASYNC_INFER:
+            self->async_infer = g_value_get_boolean(value);
+            break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
             break;
@@ -250,6 +369,9 @@ static void gst_yolov8_get_property(GObject* object,
         case PROP_SHOW_FPS:
             g_value_set_boolean(value, self->show_fps);
             break;
+        case PROP_ASYNC_INFER:
+            g_value_set_boolean(value, self->async_infer);
+            break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
             break;
@@ -259,6 +381,8 @@ static void gst_yolov8_get_property(GObject* object,
 static gboolean gst_yolov8_start(GstBaseTransform* base) {
     GstYolov8* self = GST_YOLOV8(base);
 
+    delete self->worker;
+    self->worker = nullptr;
     delete self->detector;
     self->detector = nullptr;
 
@@ -290,12 +414,19 @@ static gboolean gst_yolov8_start(GstBaseTransform* base) {
     self->fps = 0.0;
     self->has_last_frame = FALSE;
 
+    if (self->async_infer) {
+        self->worker = new AsyncInferWorker(self->detector);
+        self->worker->start();
+    }
+
     GST_DEBUG_OBJECT(self, "Loaded model %s on %s", self->model_path, self->device);
     return TRUE;
 }
 
 static gboolean gst_yolov8_stop(GstBaseTransform* base) {
     GstYolov8* self = GST_YOLOV8(base);
+    delete self->worker;
+    self->worker = nullptr;
     delete self->detector;
     self->detector = nullptr;
     return TRUE;
@@ -309,6 +440,9 @@ static gboolean gst_yolov8_set_caps(GstBaseTransform* base,
     if (!gst_video_info_from_caps(&self->info, incaps)) {
         GST_ERROR_OBJECT(self, "Failed to parse input caps");
         return FALSE;
+    }
+    if (self->worker != nullptr) {
+        self->worker->reset();
     }
     return TRUE;
 }
@@ -333,12 +467,17 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
                   static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0)));
 
     std::vector<Detection> detections;
-    try {
-        detections = self->detector->detect(image);
-    } catch (const std::exception& e) {
-        GST_ERROR_OBJECT(self, "Inference failed: %s", e.what());
-        gst_video_frame_unmap(&frame);
-        return GST_FLOW_ERROR;
+    if (self->worker != nullptr) {
+        self->worker->submit(image);
+        detections = self->worker->detections();
+    } else {
+        try {
+            detections = self->detector->detect(image);
+        } catch (const std::exception& e) {
+            GST_ERROR_OBJECT(self, "Inference failed: %s", e.what());
+            gst_video_frame_unmap(&frame);
+            return GST_FLOW_ERROR;
+        }
     }
 
     const gint64 now_us = g_get_monotonic_time();

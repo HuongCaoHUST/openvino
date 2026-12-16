@@ -1,0 +1,5 @@
+build/
+result.jpg
+*.onnx
+*.pt
+.vscode/

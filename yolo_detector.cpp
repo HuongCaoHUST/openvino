@@ -42,6 +42,9 @@ YoloDetector::YoloDetector(const std::string& model_path,
     if (in_shape_.size() != 4) {
         throw std::runtime_error("Expected a 4D model input");
     }
+    if (in_shape_[1] != 3) {
+        throw std::runtime_error("Expected a 3-channel model input");
+    }
     in_h_ = static_cast<int>(in_shape_[2]);
     in_w_ = static_cast<int>(in_shape_[3]);
     if (in_h_ != in_w_) {
@@ -50,24 +53,44 @@ YoloDetector::YoloDetector(const std::string& model_path,
     if (labels_.empty()) {
         throw std::runtime_error("Failed to load labels file: " + labels_path);
     }
+    letterboxed_ = cv::Mat(in_h_, in_w_, CV_8UC3);
+    input_tensor_ = ov::Tensor(ov::element::f32, in_shape_);
 }
 
-cv::Mat YoloDetector::letterbox(const cv::Mat& src,
-                                int size,
-                                float& scale,
-                                int& pad_x,
-                                int& pad_y) {
-    scale = std::min(size / static_cast<float>(src.cols), size / static_cast<float>(src.rows));
-    const int nw = static_cast<int>(std::round(src.cols * scale));
-    const int nh = static_cast<int>(std::round(src.rows * scale));
-    pad_x = (size - nw) / 2;
-    pad_y = (size - nh) / 2;
+void YoloDetector::preprocess(const cv::Mat& bgr, float& scale, int& pad_x, int& pad_y) {
+    scale = std::min(in_w_ / static_cast<float>(bgr.cols), in_h_ / static_cast<float>(bgr.rows));
+    const int nw = static_cast<int>(std::round(bgr.cols * scale));
+    const int nh = static_cast<int>(std::round(bgr.rows * scale));
+    pad_x = (in_w_ - nw) / 2;
+    pad_y = (in_h_ - nh) / 2;
 
-    cv::Mat resized;
-    cv::resize(src, resized, {nw, nh});
-    cv::Mat out(size, size, CV_8UC3, cv::Scalar(114, 114, 114));
-    resized.copyTo(out(cv::Rect(pad_x, pad_y, nw, nh)));
-    return out;
+    letterboxed_.setTo(cv::Scalar(114, 114, 114));
+    const cv::Rect roi(pad_x, pad_y, nw, nh);
+    if (bgr.cols == nw && bgr.rows == nh) {
+        bgr.copyTo(letterboxed_(roi));
+    } else {
+        cv::resize(bgr, letterboxed_(roi), {nw, nh});
+    }
+
+    constexpr float kNorm = 1.0f / 255.0f;
+    const size_t plane = static_cast<size_t>(in_h_) * in_w_;
+    float* dst = input_tensor_.data<float>();
+    float* dst_r = dst;
+    float* dst_g = dst + plane;
+    float* dst_b = dst + 2 * plane;
+
+    for (int y = 0; y < in_h_; ++y) {
+        const uchar* src_row = letterboxed_.ptr<uchar>(y);
+        float* row_r = dst_r + static_cast<size_t>(y) * in_w_;
+        float* row_g = dst_g + static_cast<size_t>(y) * in_w_;
+        float* row_b = dst_b + static_cast<size_t>(y) * in_w_;
+        for (int x = 0; x < in_w_; ++x) {
+            const uchar* px = src_row + x * 3;
+            row_r[x] = px[2] * kNorm;
+            row_g[x] = px[1] * kNorm;
+            row_b[x] = px[0] * kNorm;
+        }
+    }
 }
 
 std::vector<Detection> YoloDetector::detect(const cv::Mat& bgr) {
@@ -77,12 +100,9 @@ std::vector<Detection> YoloDetector::detect(const cv::Mat& bgr) {
 
     float scale;
     int pad_x, pad_y;
-    cv::Mat lb = letterbox(bgr, in_w_, scale, pad_x, pad_y);
-    cv::Mat blob = cv::dnn::blobFromImage(
-        lb, 1.0 / 255.0, cv::Size(in_w_, in_h_), cv::Scalar(), true, false);
+    preprocess(bgr, scale, pad_x, pad_y);
 
-    ov::Tensor input_tensor(ov::element::f32, in_shape_, blob.ptr<float>());
-    request_.set_input_tensor(input_tensor);
+    request_.set_input_tensor(input_tensor_);
     request_.infer();
 
     ov::Tensor output = request_.get_output_tensor();
@@ -98,27 +118,35 @@ std::vector<Detection> YoloDetector::detect(const cv::Mat& bgr) {
         throw std::runtime_error("Invalid model output shape");
     }
 
-    cv::Mat raw(channels, num_boxes, CV_32F, output.data<float>());
-    cv::Mat pred = raw.t();
+    const float* out = output.data<float>();
+    const float* cx_ptr = out;
+    const float* cy_ptr = out + num_boxes;
+    const float* w_ptr = out + 2 * num_boxes;
+    const float* h_ptr = out + 3 * num_boxes;
+    const float* scores_base = out + 4 * num_boxes;
 
-    std::vector<cv::Rect> boxes;
-    std::vector<float> confs;
-    std::vector<int> class_ids;
+    boxes_.clear();
+    confs_.clear();
+    class_ids_.clear();
 
     for (int i = 0; i < num_boxes; ++i) {
-        const float* row = pred.ptr<float>(i);
-        cv::Mat scores(1, num_classes, CV_32F, const_cast<float*>(row + 4));
-        cv::Point cls;
-        double maxv;
-        cv::minMaxLoc(scores, nullptr, &maxv, nullptr, &cls);
-        if (maxv < conf_thres_) {
+        int best_class = -1;
+        float best_conf = conf_thres_;
+        const float* score = scores_base + i;
+        for (int c = 0; c < num_classes; ++c, score += num_boxes) {
+            if (*score >= best_conf) {
+                best_conf = *score;
+                best_class = c;
+            }
+        }
+        if (best_class < 0) {
             continue;
         }
 
-        const float cx = row[0];
-        const float cy = row[1];
-        const float w = row[2];
-        const float h = row[3];
+        const float cx = cx_ptr[i];
+        const float cy = cy_ptr[i];
+        const float w = w_ptr[i];
+        const float h = h_ptr[i];
         const float x1 = (cx - w / 2 - pad_x) / scale;
         const float y1 = (cy - h / 2 - pad_y) / scale;
         const float bw = w / scale;
@@ -130,18 +158,18 @@ std::vector<Detection> YoloDetector::detect(const cv::Mat& bgr) {
             continue;
         }
 
-        boxes.push_back(box);
-        confs.push_back(static_cast<float>(maxv));
-        class_ids.push_back(cls.x);
+        boxes_.push_back(box);
+        confs_.push_back(best_conf);
+        class_ids_.push_back(best_class);
     }
 
-    std::vector<int> keep;
-    cv::dnn::NMSBoxes(boxes, confs, conf_thres_, nms_thres_, keep);
+    keep_.clear();
+    cv::dnn::NMSBoxes(boxes_, confs_, conf_thres_, nms_thres_, keep_);
 
     std::vector<Detection> results;
-    results.reserve(keep.size());
-    for (int idx : keep) {
-        results.push_back({class_ids[idx], confs[idx], boxes[idx]});
+    results.reserve(keep_.size());
+    for (int idx : keep_) {
+        results.push_back({class_ids_[idx], confs_[idx], boxes_[idx]});
     }
     return results;
 }

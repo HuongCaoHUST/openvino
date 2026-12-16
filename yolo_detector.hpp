@@ -25,16 +25,22 @@ public:
     std::string labelFor(int class_id) const;
 
 private:
-    static cv::Mat letterbox(const cv::Mat& src, int size, float& scale, int& pad_x, int& pad_y);
+    void preprocess(const cv::Mat& bgr, float& scale, int& pad_x, int& pad_y);
 
     ov::Core core_;
     std::shared_ptr<ov::Model> model_;
     ov::CompiledModel compiled_;
     ov::InferRequest request_;
     ov::Shape in_shape_;
+    ov::Tensor input_tensor_;
+    cv::Mat letterboxed_;
     int in_h_;
     int in_w_;
     float conf_thres_;
     float nms_thres_;
     std::vector<std::string> labels_;
+    std::vector<cv::Rect> boxes_;
+    std::vector<float> confs_;
+    std::vector<int> class_ids_;
+    std::vector<int> keep_;
 };

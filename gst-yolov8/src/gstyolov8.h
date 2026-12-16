@@ -21,9 +21,13 @@ struct _GstYolov8 {
     gfloat conf_thres;
     gfloat nms_thres;
     gboolean draw;
+    gboolean show_fps;
 
     GstVideoInfo info;
     YoloDetector* detector;
+    gint64 last_frame_us;
+    gdouble fps;
+    gboolean has_last_frame;
 };
 
 G_END_DECLS

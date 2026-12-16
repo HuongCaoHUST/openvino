@@ -111,7 +111,7 @@ Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `nms-th
 ```bash
 source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
 GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
-  filesrc location=004.mp4 ! qtdemux ! h264parse ! avdec_h264 \
+  filesrc location=004.mp4 ! qtdemux name=demux demux.video_0 ! h264parse ! avdec_h264 \
   ! videoconvert ! video/x-raw,format=BGR \
   ! yolov8 model-path=yolov8n_openvino_model/yolov8n.xml labels-path=labels.txt device=CPU \
   ! videoconvert ! video/x-raw,format=I420 \
@@ -119,8 +119,17 @@ GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
   ! h264parse ! mp4mux ! filesink location=004_out.mp4
 ```
 
-To view the result live instead of writing a file, replace the encoder and sink with:
+To view the result directly on Wayland with FPS shown in the top-left corner:
 
-```text
-! videoconvert ! autovideosink
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
+  filesrc location=004.mp4 ! qtdemux name=demux demux.video_0 ! h264parse ! avdec_h264 \
+  ! videoconvert ! video/x-raw,format=BGR \
+  ! yolov8 model-path=yolov8n_openvino_model/yolov8n.xml labels-path=labels.txt device=CPU conf-thres=0.25 nms-thres=0.45 draw=true show-fps=true \
+  ! videoconvert ! waylandsink sync=false
 ```
+
+For a live camera on Wayland, replace the source with `v4l2src device=/dev/video0` and add `! videoconvert ! video/x-raw,format=BGR` before `yolov8`.
+
+The `yolov8` element also accepts `show-fps=false` to hide the FPS overlay.

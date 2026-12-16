@@ -25,6 +25,7 @@ enum {
     PROP_CONF_THRES,
     PROP_NMS_THRES,
     PROP_DRAW,
+    PROP_SHOW_FPS,
 };
 
 static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE(
@@ -127,6 +128,15 @@ static void gst_yolov8_class_init(GstYolov8Class* klass) {
             "Draw detected bounding boxes on frames",
             TRUE,
             static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+    g_object_class_install_property(
+        gobject_class,
+        PROP_SHOW_FPS,
+        g_param_spec_boolean(
+            "show-fps",
+            "Show FPS",
+            "Draw the current processing FPS in the top-left corner",
+            TRUE,
+            static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
     gst_element_class_set_details_simple(
         gstelement_class,
@@ -155,8 +165,12 @@ static void gst_yolov8_init(GstYolov8* self) {
     self->conf_thres = 0.25f;
     self->nms_thres = 0.45f;
     self->draw = TRUE;
+    self->show_fps = TRUE;
     gst_video_info_init(&self->info);
     self->detector = nullptr;
+    self->last_frame_us = 0;
+    self->fps = 0.0;
+    self->has_last_frame = FALSE;
 
     gst_base_transform_set_in_place(GST_BASE_TRANSFORM(self), TRUE);
 }
@@ -199,6 +213,9 @@ static void gst_yolov8_set_property(GObject* object,
         case PROP_DRAW:
             self->draw = g_value_get_boolean(value);
             break;
+        case PROP_SHOW_FPS:
+            self->show_fps = g_value_get_boolean(value);
+            break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
             break;
@@ -229,6 +246,9 @@ static void gst_yolov8_get_property(GObject* object,
             break;
         case PROP_DRAW:
             g_value_set_boolean(value, self->draw);
+            break;
+        case PROP_SHOW_FPS:
+            g_value_set_boolean(value, self->show_fps);
             break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
@@ -265,6 +285,10 @@ static gboolean gst_yolov8_start(GstBaseTransform* base) {
         GST_ERROR_OBJECT(self, "Failed to initialize detector: %s", e.what());
         return FALSE;
     }
+
+    self->last_frame_us = 0;
+    self->fps = 0.0;
+    self->has_last_frame = FALSE;
 
     GST_DEBUG_OBJECT(self, "Loaded model %s on %s", self->model_path, self->device);
     return TRUE;
@@ -317,6 +341,17 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
         return GST_FLOW_ERROR;
     }
 
+    const gint64 now_us = g_get_monotonic_time();
+    if (self->has_last_frame && now_us > self->last_frame_us) {
+        const gdouble dt = (now_us - self->last_frame_us) / 1e6;
+        if (dt > 0.0) {
+            const gdouble inst_fps = 1.0 / dt;
+            self->fps = self->fps > 0.0 ? self->fps * 0.9 + inst_fps * 0.1 : inst_fps;
+        }
+    }
+    self->last_frame_us = now_us;
+    self->has_last_frame = TRUE;
+
     if (self->draw) {
         for (const Detection& det : detections) {
             const std::string label = self->detector->labelFor(det.class_id) + " " +
@@ -325,6 +360,25 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
             cv::putText(image, label, {det.box.x, std::max(det.box.y - 5, 10)},
                         cv::FONT_HERSHEY_SIMPLEX, 0.6, {0, 255, 0}, 2);
         }
+    }
+
+    if (self->show_fps) {
+        const std::string fps_text = cv::format("FPS: %.1f", self->fps);
+        int baseline = 0;
+        const cv::Size text_size =
+            cv::getTextSize(fps_text, cv::FONT_HERSHEY_SIMPLEX, 0.7, 2, &baseline);
+        cv::rectangle(image,
+                      {10, 10},
+                      {10 + text_size.width + 12, 10 + text_size.height + 12},
+                      {0, 0, 0},
+                      cv::FILLED);
+        cv::putText(image,
+                    fps_text,
+                    {16, 10 + text_size.height + 6},
+                    cv::FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    {0, 255, 255},
+                    2);
     }
 
     gst_video_frame_unmap(&frame);

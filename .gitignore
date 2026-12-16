@@ -8,3 +8,4 @@ openvino_toolkit_*/
 gst-yolov8/build/
 
 004_out.mp4
+bench/

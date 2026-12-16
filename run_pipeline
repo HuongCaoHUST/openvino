@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ $# -gt 1 ]]; then
+    echo "Usage: $(basename "$0") [video]" >&2
+    exit 1
+fi
+
+INPUT="${1:-$PROJECT_DIR/004.mp4}"
+if [[ ! -f "$INPUT" ]]; then
+    echo "Input video not found: $INPUT" >&2
+    exit 1
+fi
+
+OPENVINO_SETUP="$(ls -1 "$PROJECT_DIR"/openvino_toolkit_*/setupvars.sh 2>/dev/null | head -n 1 || true)"
+if [[ -z "$OPENVINO_SETUP" ]]; then
+    echo "OpenVINO archive is not extracted in $PROJECT_DIR" >&2
+    exit 1
+fi
+set +u
+source "$OPENVINO_SETUP" >/dev/null
+set -u
+
+PLUGIN_DIR="$PROJECT_DIR/gst-yolov8/build/src"
+if [[ ! -f "$PLUGIN_DIR/libgstyolov8.so" ]]; then
+    echo "GStreamer plugin not built: $PLUGIN_DIR/libgstyolov8.so" >&2
+    exit 1
+fi
+export GST_PLUGIN_PATH="$PLUGIN_DIR${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}"
+
+GST_LAUNCH="/usr/bin/gst-launch-1.0"
+if [[ ! -x "$GST_LAUNCH" ]]; then
+    GST_LAUNCH="$(command -v gst-launch-1.0)"
+fi
+
+exec "$GST_LAUNCH" -q \
+    filesrc location="$INPUT" \
+    ! qtdemux name=demux demux.video_0 \
+    ! h264parse \
+    ! avdec_h264 \
+    ! videoconvert \
+    ! video/x-raw,format=BGR \
+    ! yolov8 \
+        model-path="$PROJECT_DIR/yolov8n_openvino_model/yolov8n.xml" \
+        labels-path="$PROJECT_DIR/labels.txt" \
+        device=GPU \
+        conf-thres=0.25 \
+        nms-thres=0.45 \
+        draw=true \
+        show-fps=true \
+    ! videoconvert \
+    ! waylandsink sync=true

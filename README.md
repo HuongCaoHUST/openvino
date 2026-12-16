@@ -74,6 +74,20 @@ Example:
 
 Class names are loaded from `labels.txt` (80 COCO classes, one per line) in the working directory.
 
+## Quick run script
+
+Run with default settings (Wayland output, GPU, `sync=true`, FPS overlay on `004.mp4`):
+
+```bash
+./run_pipeline
+```
+
+Optionally pass another video file:
+
+```bash
+./run_pipeline bench/004_720p.mp4
+```
+
 ## GStreamer element
 
 The plugin in `gst-yolov8/` is based on the GStreamer `gst-template` (`GstBaseTransform`).
@@ -104,7 +118,7 @@ GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
   ! videoconvert ! jpegenc ! filesink location=gst_result.jpg
 ```
 
-Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `nms-thres`, `draw`.
+Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `nms-thres`, `draw`, `show-fps`.
 
 ### Video example
 
@@ -126,10 +140,45 @@ source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
 GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
   filesrc location=004.mp4 ! qtdemux name=demux demux.video_0 ! h264parse ! avdec_h264 \
   ! videoconvert ! video/x-raw,format=BGR \
-  ! yolov8 model-path=yolov8n_openvino_model/yolov8n.xml labels-path=labels.txt device=CPU conf-thres=0.25 nms-thres=0.45 draw=true show-fps=true \
-  ! videoconvert ! waylandsink sync=false
+  ! yolov8 model-path=yolov8n_openvino_model/yolov8n.xml labels-path=labels.txt device=GPU conf-thres=0.25 nms-thres=0.45 draw=true show-fps=true \
+  ! videoconvert ! waylandsink sync=true
 ```
 
 For a live camera on Wayland, replace the source with `v4l2src device=/dev/video0` and add `! videoconvert ! video/x-raw,format=BGR` before `yolov8`.
 
 The `yolov8` element also accepts `show-fps=false` to hide the FPS overlay.
+
+### CPU/GPU and sync notes
+
+#### Device (`device=CPU|GPU|AUTO`)
+
+Measured on this machine with `004.mp4` (1920x1080, 30 FPS, 510 frames):
+
+| Device | Inference time | Pipeline throughput | Notes |
+|---|---:|---:|---|
+| `CPU` | ~41–44 ms/frame | ~19 FPS | Works, but slower than the 30 FPS source |
+| `GPU` | ~21–23 ms/frame | ~39 FPS | Intel integrated GPU; fast enough for real time |
+| `AUTO` | ~51–55 ms/frame | — | Slower than CPU on this machine; prefer explicit `GPU` |
+
+Recommendation: use `device=GPU` for real-time video. If GPU is unavailable, use `CPU` with `sync=false` or lower the model input size / skip frames.
+
+#### Sink sync flag (`waylandsink sync=true|false`)
+
+- `sync=true`: the sink waits for each frame's PTS to match the pipeline clock. Playback keeps the original duration (30 FPS source → ~17 s), and frames are displayed at the source rate. If processing is slower than real time, late frames can be dropped (`waylandsink` default `max-lateness` is 5 ms), causing stutter. Use with `device=GPU` for smooth real-time viewing.
+- `sync=false`: the sink does not wait for the clock and displays frames as fast as the pipeline produces them. Its duration can be shorter than the source (e.g. ~13 s for GPU, ~27 s for CPU), and the FPS overlay shows maximum processing throughput. Use for benchmarking, recording, or CPU preview.
+- `sync=false` does not itself drop frames; it removes clock pacing/backpressure. `sync=true` may drop frames only when the pipeline cannot keep up with the source timestamps.
+- The FPS overlay is a smoothed (EMA) measure of the processing rate inside `yolov8`, so with `sync=true` it is capped near the source FPS, while `sync=false` reports the actual processing throughput.
+
+### Resolution benchmark
+
+Generated resized versions of `004.mp4` are in `bench/` (all 30 FPS, 510 frames, ~17 s). Measured with `device=GPU`, `waylandsink`/`fakesink sync=false`, single run per file (includes pipeline/model startup):
+
+| Video | Resolution | Time | Throughput |
+|---|---|---:|---:|
+| `bench/004_240p.mp4` | 426×240 | 8053 ms | ~63.3 FPS |
+| `bench/004_360p.mp4` | 640×360 | 7988 ms | ~63.8 FPS |
+| `bench/004_480p.mp4` | 854×480 | 8458 ms | ~60.3 FPS |
+| `bench/004_720p.mp4` | 1280×720 | 8419 ms | ~60.6 FPS |
+| `bench/004_1080p.mp4` | 1920×1080 | 9446 ms | ~54.0 FPS |
+
+Resolution has a small effect on throughput because inference on the fixed 640×640 model input dominates; even 1080p runs well above the 30 FPS source rate.

@@ -45,6 +45,23 @@ if [[ ! -x "$GST_LAUNCH" ]]; then
     GST_LAUNCH="$(command -v gst-launch-1.0)"
 fi
 
+GST_INSPECT="${GST_LAUNCH%gst-launch-1.0}gst-inspect-1.0"
+if [[ ! -x "$GST_INSPECT" ]]; then
+    GST_INSPECT="$(command -v gst-inspect-1.0 || true)"
+fi
+
+# Prefer the Raspberry Pi V4L2 hardware H.264 decoder when available.
+# Override with H264_DECODER=avdec_h264 or H264_DECODER=v4l2h264dec.
+DECODER="${H264_DECODER:-auto}"
+if [[ "$DECODER" == "auto" ]]; then
+    DECODER="avdec_h264"
+    if [[ -e /dev/video10 && -n "$GST_INSPECT" && -x "$GST_INSPECT" ]] &&
+        "$GST_INSPECT" v4l2h264dec >/dev/null 2>&1; then
+        DECODER="v4l2h264dec"
+    fi
+fi
+echo "[pipeline] H.264 decoder: $DECODER" >&2
+
 if [[ "${GSTSHARK:-0}" =~ ^(1|true|TRUE|yes|YES)$ ]]; then
     SHARK_DIR="$PROJECT_DIR/gstshark_logs/$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$SHARK_DIR"
@@ -60,7 +77,7 @@ exec "$GST_LAUNCH" -q \
     filesrc location="$INPUT" \
     ! qtdemux name=demux demux.video_0 \
     ! h264parse \
-    ! avdec_h264 \
+    ! "$DECODER" \
     ! videoconvert \
     ! video/x-raw,format=BGR \
     ! yolov8 \

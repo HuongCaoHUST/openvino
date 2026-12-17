@@ -94,6 +94,13 @@ Optionally pass another video file:
 OPENVINO_SETUP=/opt/intel/openvino_2025.2.0/setupvars.sh ./run_pipeline
 ```
 
+On Raspberry Pi 4B, `run_pipeline` automatically uses the V4L2 hardware H.264 decoder (`v4l2h264dec`, `/dev/video10`) when available, falling back to software `avdec_h264`. To force a decoder:
+
+```bash
+H264_DECODER=v4l2h264dec ./run_pipeline
+H264_DECODER=avdec_h264 ./run_pipeline
+```
+
 ### GstShark debug
 
 Run with GstShark tracing enabled (writes CTF trace files and a readable trace log under `gstshark_logs/<timestamp>/`):

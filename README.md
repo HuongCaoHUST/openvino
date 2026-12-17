@@ -6,13 +6,6 @@
 [![GStreamer](https://img.shields.io/badge/GStreamer-1.x-FF3131?logo=gstreamer&logoColor=white)](https://gstreamer.freedesktop.org/)
 [![Ultralytics YOLO](https://img.shields.io/badge/Ultralytics-YOLOv8%20%7C%20YOLO26-111F68?logo=ultralytics&logoColor=white)](https://docs.ultralytics.com/)
 [![ONNX](https://img.shields.io/badge/ONNX-Model-005CED?logo=onnx&logoColor=white)](https://onnx.ai/)
-[![CMake](https://img.shields.io/badge/CMake-%3E%3D%203.15-064F8C?logo=cmake&logoColor=white)](https://cmake.org/)
-[![Meson](https://img.shields.io/badge/Meson-Build-2B2D42?logo=meson&logoColor=white)](https://mesonbuild.com/)
-[![Python](https://img.shields.io/badge/Python-3.x-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?logo=linux&logoColor=black)](https://www.kernel.org/)
-[![Raspberry Pi 4B](https://img.shields.io/badge/Raspberry%20Pi-4B-C51A4A?logo=raspberrypi&logoColor=white)](https://www.raspberrypi.com/)
-[![Wayland](https://img.shields.io/badge/Wayland-Display-FFBC00?logo=wayland&logoColor=black)](https://wayland.freedesktop.org/)
-[![OC-SORT](https://img.shields.io/badge/OC--SORT-Tracking-4B8BBE?logo=opencv&logoColor=white)](https://github.com/noahcao/OC_SORT)
 
 YOLOv8 / YOLO26 inference using OpenVINO (C++), OpenCV and GStreamer.
 

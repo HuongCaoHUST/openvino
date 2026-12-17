@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <new>
@@ -21,6 +22,85 @@
 
 #include "gstyolov8.h"
 #include "ocsort_tracker.hpp"
+
+static bool isYuvFormat(YoloPixelFormat format) {
+    return format != YoloPixelFormat::BGR;
+}
+
+class FrameCopy {
+public:
+    void copyFrom(const YoloFrame& frame) {
+        format = frame.format;
+        width = frame.width;
+        height = frame.height;
+        bt709 = frame.bt709;
+        full_range = frame.full_range;
+        for (auto& plane : planes) {
+            plane.clear();
+        }
+        for (auto& s : stride) {
+            s = 0;
+        }
+        if (width <= 0 || height <= 0 || frame.data[0] == nullptr) {
+            return;
+        }
+
+        if (format == YoloPixelFormat::BGR) {
+            copyPlane(0, frame.data[0], frame.stride[0], height, width * 3);
+            return;
+        }
+
+        const int chroma_w = (width + 1) / 2;
+        const int chroma_h = (height + 1) / 2;
+        copyPlane(0, frame.data[0], frame.stride[0], height, width);
+
+        if (format == YoloPixelFormat::NV12 || format == YoloPixelFormat::NV21) {
+            if (frame.data[1] != nullptr) {
+                copyPlane(1, frame.data[1], frame.stride[1], chroma_h, chroma_w * 2);
+            }
+        } else {
+            if (frame.data[1] != nullptr) {
+                copyPlane(1, frame.data[1], frame.stride[1], chroma_h, chroma_w);
+            }
+            if (frame.data[2] != nullptr) {
+                copyPlane(2, frame.data[2], frame.stride[2], chroma_h, chroma_w);
+            }
+        }
+    }
+
+    YoloFrame view() const {
+        YoloFrame frame;
+        frame.format = format;
+        frame.width = width;
+        frame.height = height;
+        frame.bt709 = bt709;
+        frame.full_range = full_range;
+        for (int i = 0; i < 3; ++i) {
+            frame.data[i] = planes[i].empty() ? nullptr : planes[i].data();
+            frame.stride[i] = stride[i];
+        }
+        return frame;
+    }
+
+private:
+    void copyPlane(int plane, const uint8_t* src, size_t src_stride, int rows, int row_bytes) {
+        stride[plane] = static_cast<size_t>(row_bytes);
+        planes[plane].resize(static_cast<size_t>(rows) * row_bytes);
+        for (int y = 0; y < rows; ++y) {
+            std::memcpy(planes[plane].data() + static_cast<size_t>(y) * row_bytes,
+                        src + static_cast<size_t>(y) * src_stride,
+                        row_bytes);
+        }
+    }
+
+    YoloPixelFormat format = YoloPixelFormat::BGR;
+    std::vector<uint8_t> planes[3];
+    size_t stride[3] = {0, 0, 0};
+    int width = 0;
+    int height = 0;
+    bool bt709 = false;
+    bool full_range = false;
+};
 
 class AsyncInferWorker {
 public:
@@ -61,23 +141,23 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         latest_ = Result{};
         fetched_sequence_ = 0;
-        pending_ = cv::Mat();
+        pending_ = FrameCopy();
     }
 
     void reset() {
         std::lock_guard<std::mutex> lock(mutex_);
         has_pending_ = false;
-        pending_ = cv::Mat();
+        pending_ = FrameCopy();
         latest_ = Result{};
         fetched_sequence_ = 0;
     }
 
-    void submit(const cv::Mat& frame, double timestamp) {
+    void submit(const YoloFrame& frame, double timestamp) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!running_) {
             return;
         }
-        pending_ = frame.clone();
+        pending_.copyFrom(frame);
         pending_timestamp_ = timestamp;
         has_pending_ = true;
         cv_.notify_one();
@@ -111,15 +191,16 @@ private:
             if (!running_) {
                 break;
             }
-            cv::Mat frame = std::move(pending_);
+            FrameCopy frame = std::move(pending_);
             const double timestamp = pending_timestamp_;
             has_pending_ = false;
-            pending_ = cv::Mat();
+            pending_ = FrameCopy();
             lock.unlock();
 
             std::vector<Detection> result;
             try {
-                result = detector_->detect(frame);
+                const YoloFrame view = frame.view();
+                result = detector_->detect(view);
             } catch (const std::exception&) {
                 result.clear();
             }
@@ -141,12 +222,264 @@ private:
     std::thread thread_;
     bool running_ = false;
     bool has_pending_ = false;
-    cv::Mat pending_;
+    FrameCopy pending_;
     double pending_timestamp_ = 0.0;
     Result latest_;
     uint64_t completed_count_ = 0;
     uint64_t fetched_sequence_ = 0;
 };
+
+static bool gstFormatToYolo(GstVideoFormat format, YoloPixelFormat& out) {
+    switch (format) {
+        case GST_VIDEO_FORMAT_BGR:
+            out = YoloPixelFormat::BGR;
+            return true;
+        case GST_VIDEO_FORMAT_NV12:
+            out = YoloPixelFormat::NV12;
+            return true;
+        case GST_VIDEO_FORMAT_NV21:
+            out = YoloPixelFormat::NV21;
+            return true;
+        case GST_VIDEO_FORMAT_I420:
+            out = YoloPixelFormat::I420;
+            return true;
+        case GST_VIDEO_FORMAT_YV12:
+            out = YoloPixelFormat::YV12;
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct YuvColor {
+    int y;
+    int u;
+    int v;
+};
+
+struct YuvView {
+    GstVideoFormat format = GST_VIDEO_FORMAT_UNKNOWN;
+    int width = 0;
+    int height = 0;
+    uint8_t* y = nullptr;
+    int y_stride = 0;
+    uint8_t* uv = nullptr;
+    int uv_stride = 0;
+    uint8_t* u = nullptr;
+    int u_stride = 0;
+    uint8_t* v = nullptr;
+    int v_stride = 0;
+    bool semi_planar = false;
+    bool swap_uv = false;
+};
+
+static YuvView makeYuvView(const GstVideoFrame& frame, GstVideoFormat format) {
+    YuvView view;
+    view.format = format;
+    view.width = static_cast<int>(GST_VIDEO_FRAME_WIDTH(&frame));
+    view.height = static_cast<int>(GST_VIDEO_FRAME_HEIGHT(&frame));
+    view.y = static_cast<uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0));
+    view.y_stride = static_cast<int>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0));
+
+    if (format == GST_VIDEO_FORMAT_NV12 || format == GST_VIDEO_FORMAT_NV21) {
+        view.semi_planar = true;
+        view.swap_uv = format == GST_VIDEO_FORMAT_NV21;
+        view.uv = static_cast<uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 1));
+        view.uv_stride = static_cast<int>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 1));
+    } else if (format == GST_VIDEO_FORMAT_I420) {
+        view.u = static_cast<uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 1));
+        view.u_stride = static_cast<int>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 1));
+        view.v = static_cast<uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 2));
+        view.v_stride = static_cast<int>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 2));
+    } else if (format == GST_VIDEO_FORMAT_YV12) {
+        view.v = static_cast<uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 1));
+        view.v_stride = static_cast<int>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 1));
+        view.u = static_cast<uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 2));
+        view.u_stride = static_cast<int>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 2));
+    }
+    return view;
+}
+
+static int clampColor(int v) {
+    return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+static YuvColor rgbToYuvColor(int r, int g, int b, bool bt709, bool full_range) {
+    const float kr = bt709 ? 0.2126f : 0.299f;
+    const float kb = bt709 ? 0.0722f : 0.114f;
+    const float kg = 1.0f - kr - kb;
+    const float yf = (kr * r + kg * g + kb * b) / 255.0f;
+    const float cb = (b / 255.0f - yf) / (2.0f * (1.0f - kb));
+    const float cr = (r / 255.0f - yf) / (2.0f * (1.0f - kr));
+
+    YuvColor color;
+    if (full_range) {
+        color.y = clampColor(static_cast<int>(std::lround(yf * 255.0f)));
+        color.u = clampColor(static_cast<int>(std::lround(128.0f + cb * 255.0f)));
+        color.v = clampColor(static_cast<int>(std::lround(128.0f + cr * 255.0f)));
+    } else {
+        color.y = clampColor(static_cast<int>(std::lround(16.0f + 219.0f * yf)));
+        color.u = clampColor(static_cast<int>(std::lround(128.0f + 224.0f * cb)));
+        color.v = clampColor(static_cast<int>(std::lround(128.0f + 224.0f * cr)));
+    }
+    return color;
+}
+
+static inline void setYuvPixel(const YuvView& view,
+                               int x,
+                               int y,
+                               const YuvColor& color) {
+    if (static_cast<unsigned>(x) >= static_cast<unsigned>(view.width) ||
+        static_cast<unsigned>(y) >= static_cast<unsigned>(view.height)) {
+        return;
+    }
+    view.y[static_cast<size_t>(y) * view.y_stride + x] = static_cast<uint8_t>(color.y);
+    const int cx = x >> 1;
+    const int cy = y >> 1;
+    if (view.semi_planar) {
+        uint8_t* p = view.uv + static_cast<size_t>(cy) * view.uv_stride + cx * 2;
+        if (view.swap_uv) {
+            p[0] = static_cast<uint8_t>(color.v);
+            p[1] = static_cast<uint8_t>(color.u);
+        } else {
+            p[0] = static_cast<uint8_t>(color.u);
+            p[1] = static_cast<uint8_t>(color.v);
+        }
+    } else {
+        view.u[static_cast<size_t>(cy) * view.u_stride + cx] = static_cast<uint8_t>(color.u);
+        view.v[static_cast<size_t>(cy) * view.v_stride + cx] = static_cast<uint8_t>(color.v);
+    }
+}
+
+static inline void blendYuvPixel(const YuvView& view,
+                                 int x,
+                                 int y,
+                                 const YuvColor& color,
+                                 float alpha) {
+    if (alpha <= 0.0f ||
+        static_cast<unsigned>(x) >= static_cast<unsigned>(view.width) ||
+        static_cast<unsigned>(y) >= static_cast<unsigned>(view.height)) {
+        return;
+    }
+    const float inv = 1.0f - alpha;
+    uint8_t* yp = view.y + static_cast<size_t>(y) * view.y_stride + x;
+    *yp = static_cast<uint8_t>(std::lround(*yp * inv + color.y * alpha));
+
+    const int cx = x >> 1;
+    const int cy = y >> 1;
+    if (view.semi_planar) {
+        uint8_t* p = view.uv + static_cast<size_t>(cy) * view.uv_stride + cx * 2;
+        int old_u = view.swap_uv ? p[1] : p[0];
+        int old_v = view.swap_uv ? p[0] : p[1];
+        const uint8_t new_u = static_cast<uint8_t>(std::lround(old_u * inv + color.u * alpha));
+        const uint8_t new_v = static_cast<uint8_t>(std::lround(old_v * inv + color.v * alpha));
+        if (view.swap_uv) {
+            p[0] = new_v;
+            p[1] = new_u;
+        } else {
+            p[0] = new_u;
+            p[1] = new_v;
+        }
+    } else {
+        uint8_t* up = view.u + static_cast<size_t>(cy) * view.u_stride + cx;
+        uint8_t* vp = view.v + static_cast<size_t>(cy) * view.v_stride + cx;
+        *up = static_cast<uint8_t>(std::lround(*up * inv + color.u * alpha));
+        *vp = static_cast<uint8_t>(std::lround(*vp * inv + color.v * alpha));
+    }
+}
+
+static void fillRectYuv(const YuvView& view,
+                        int x0,
+                        int y0,
+                        int x1,
+                        int y1,
+                        const YuvColor& color) {
+    x0 = std::max(0, x0);
+    y0 = std::max(0, y0);
+    x1 = std::min(view.width - 1, x1);
+    y1 = std::min(view.height - 1, y1);
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            setYuvPixel(view, x, y, color);
+        }
+    }
+}
+
+static void drawRectYuv(const YuvView& view,
+                        const cv::Rect& box,
+                        const YuvColor& color,
+                        int thickness) {
+    const int x0 = std::max(0, box.x);
+    const int y0 = std::max(0, box.y);
+    const int x1 = std::min(view.width - 1, box.x + box.width - 1);
+    const int y1 = std::min(view.height - 1, box.y + box.height - 1);
+    if (x0 > x1 || y0 > y1) {
+        return;
+    }
+    for (int t = 0; t < thickness; ++t) {
+        const int yt = y0 + t;
+        const int yb = y1 - t;
+        if (yt <= y1) {
+            for (int x = x0; x <= x1; ++x) {
+                setYuvPixel(view, x, yt, color);
+            }
+        }
+        if (yb >= y0 && yb != yt) {
+            for (int x = x0; x <= x1; ++x) {
+                setYuvPixel(view, x, yb, color);
+            }
+        }
+        const int xl = x0 + t;
+        const int xr = x1 - t;
+        if (xl <= x1) {
+            for (int y = y0; y <= y1; ++y) {
+                setYuvPixel(view, xl, y, color);
+            }
+        }
+        if (xr >= x0 && xr != xl) {
+            for (int y = y0; y <= y1; ++y) {
+                setYuvPixel(view, xr, y, color);
+            }
+        }
+    }
+}
+
+static void drawTextYuv(const YuvView& view,
+                        const std::string& text,
+                        cv::Point org,
+                        double font_scale,
+                        int thickness,
+                        const YuvColor& color) {
+    int baseline = 0;
+    const cv::Size text_size =
+        cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, font_scale, thickness, &baseline);
+    const int pad = thickness + 1;
+    const int mask_w = text_size.width + 2 * pad;
+    const int mask_h = text_size.height + baseline + 2 * pad;
+    if (mask_w <= 0 || mask_h <= 0) {
+        return;
+    }
+    cv::Mat mask(mask_h, mask_w, CV_8UC1, cv::Scalar(0));
+    cv::putText(mask,
+                text,
+                {pad, pad + text_size.height},
+                cv::FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                cv::Scalar(255),
+                thickness,
+                cv::LINE_AA);
+
+    const int left = org.x - pad;
+    const int top = org.y - pad - text_size.height;
+    for (int my = 0; my < mask_h; ++my) {
+        const uchar* row = mask.ptr<uchar>(my);
+        for (int mx = 0; mx < mask_w; ++mx) {
+            if (row[mx] != 0) {
+                blendYuvPixel(view, left + mx, top + my, color, row[mx] / 255.0f);
+            }
+        }
+    }
+}
 
 GST_DEBUG_CATEGORY_STATIC(gst_yolov8_debug);
 #define GST_CAT_DEFAULT gst_yolov8_debug
@@ -170,13 +503,13 @@ static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE(
     "sink",
     GST_PAD_SINK,
     GST_PAD_ALWAYS,
-    GST_STATIC_CAPS("video/x-raw, format=BGR, width=[1, MAX], height=[1, MAX]"));
+    GST_STATIC_CAPS("video/x-raw, format={NV12,I420,NV21,YV12,BGR}, width=[1, MAX], height=[1, MAX]"));
 
 static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE(
     "src",
     GST_PAD_SRC,
     GST_PAD_ALWAYS,
-    GST_STATIC_CAPS("video/x-raw, format=BGR, width=[1, MAX], height=[1, MAX]"));
+    GST_STATIC_CAPS("video/x-raw, format={NV12,I420,NV21,YV12,BGR}, width=[1, MAX], height=[1, MAX]"));
 
 #define gst_yolov8_parent_class parent_class
 G_DEFINE_TYPE(GstYolov8, gst_yolov8, GST_TYPE_BASE_TRANSFORM);
@@ -575,11 +908,51 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
         return GST_FLOW_ERROR;
     }
 
-    cv::Mat image(static_cast<int>(GST_VIDEO_FRAME_HEIGHT(&frame)),
-                  static_cast<int>(GST_VIDEO_FRAME_WIDTH(&frame)),
-                  CV_8UC3,
-                  GST_VIDEO_FRAME_PLANE_DATA(&frame, 0),
-                  static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0)));
+    const GstVideoFormat gst_format = GST_VIDEO_FRAME_FORMAT(&frame);
+    YoloPixelFormat pixel_format;
+    if (!gstFormatToYolo(gst_format, pixel_format)) {
+        GST_ERROR_OBJECT(self, "Unsupported input format");
+        gst_video_frame_unmap(&frame);
+        return GST_FLOW_ERROR;
+    }
+
+    const int frame_width = static_cast<int>(GST_VIDEO_FRAME_WIDTH(&frame));
+    const int frame_height = static_cast<int>(GST_VIDEO_FRAME_HEIGHT(&frame));
+    YoloFrame frame_view;
+    frame_view.format = pixel_format;
+    frame_view.width = frame_width;
+    frame_view.height = frame_height;
+    frame_view.bt709 = GST_VIDEO_INFO_COLORIMETRY(&self->info).matrix == GST_VIDEO_COLOR_MATRIX_BT709;
+    frame_view.full_range =
+        GST_VIDEO_INFO_COLORIMETRY(&self->info).range == GST_VIDEO_COLOR_RANGE_0_255;
+    frame_view.data[0] =
+        static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0));
+    frame_view.stride[0] = static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0));
+    if (pixel_format != YoloPixelFormat::BGR) {
+        frame_view.data[1] =
+            static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 1));
+        frame_view.stride[1] = static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 1));
+        if (pixel_format != YoloPixelFormat::NV12 &&
+            pixel_format != YoloPixelFormat::NV21) {
+            frame_view.data[2] =
+                static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 2));
+            frame_view.stride[2] =
+                static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 2));
+        }
+    }
+
+    const bool use_yuv = isYuvFormat(pixel_format);
+    cv::Mat image;
+    YuvView yuv_view;
+    if (use_yuv) {
+        yuv_view = makeYuvView(frame, gst_format);
+    } else {
+        image = cv::Mat(frame_height,
+                        frame_width,
+                        CV_8UC3,
+                        GST_VIDEO_FRAME_PLANE_DATA(&frame, 0),
+                        static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0)));
+    }
 
     double timestamp = 0.0;
     const GstClockTime pts = GST_BUFFER_PTS(buf);
@@ -612,7 +985,7 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
     if (self->worker != nullptr) {
         const gint interval = std::max(1, self->infer_interval);
         if (self->frame_count % static_cast<guint64>(interval) == 0) {
-            self->worker->submit(image, timestamp);
+            self->worker->submit(frame_view, timestamp);
         }
 
         AsyncInferWorker::Result latest;
@@ -633,7 +1006,7 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
         }
     } else {
         try {
-            detections = self->detector->detect(image);
+            detections = self->detector->detect(frame_view);
         } catch (const std::exception& e) {
             GST_ERROR_OBJECT(self, "Inference failed: %s", e.what());
             gst_video_frame_unmap(&frame);
@@ -661,6 +1034,30 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
     self->last_frame_us = now_us;
     self->has_last_frame = TRUE;
 
+    const bool bt709 = frame_view.bt709;
+    const bool full_range = frame_view.full_range;
+    const YuvColor green = rgbToYuvColor(0, 255, 0, bt709, full_range);
+    const YuvColor yellow = rgbToYuvColor(255, 255, 0, bt709, full_range);
+    const YuvColor black = rgbToYuvColor(0, 0, 0, bt709, full_range);
+    const cv::Rect clip_rect(0, 0, frame_width, frame_height);
+
+    auto drawBoxLabel = [&](const cv::Rect& box, const std::string& label) {
+        const cv::Point text_org(box.x, std::max(box.y - 5, 10));
+        if (use_yuv) {
+            drawRectYuv(yuv_view, box, green, 2);
+            drawTextYuv(yuv_view, label, text_org, 0.6, 2, green);
+        } else {
+            cv::rectangle(image, box, {0, 255, 0}, 2);
+            cv::putText(image,
+                        label,
+                        text_org,
+                        cv::FONT_HERSHEY_SIMPLEX,
+                        0.6,
+                        {0, 255, 0},
+                        2);
+        }
+    };
+
     if (self->draw) {
         if (self->tracker != nullptr) {
             for (const TrackedObject& object : tracked) {
@@ -668,25 +1065,23 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
                              cvRound(object.box.y),
                              cvRound(object.box.width),
                              cvRound(object.box.height));
-                box &= cv::Rect(0, 0, image.cols, image.rows);
+                box &= clip_rect;
                 if (box.area() <= 0) {
                     continue;
                 }
-                const cv::Scalar color(0, 255, 0);
                 const std::string label = self->detector->labelFor(object.class_id) + " #" +
                                           std::to_string(object.track_id) + " " +
                                           cv::format("%.2f", object.conf);
-                cv::rectangle(image, box, color, 2);
-                cv::putText(image, label, {box.x, std::max(box.y - 5, 10)},
-                            cv::FONT_HERSHEY_SIMPLEX, 0.6, color, 2);
+                drawBoxLabel(box, label);
             }
         } else {
             for (const Detection& det : detections) {
+                if (det.box.area() <= 0) {
+                    continue;
+                }
                 const std::string label = self->detector->labelFor(det.class_id) + " " +
                                           cv::format("%.2f", det.conf);
-                cv::rectangle(image, det.box, {0, 255, 0}, 2);
-                cv::putText(image, label, {det.box.x, std::max(det.box.y - 5, 10)},
-                            cv::FONT_HERSHEY_SIMPLEX, 0.6, {0, 255, 0}, 2);
+                drawBoxLabel(det.box, label);
             }
         }
     }
@@ -696,18 +1091,22 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
         int baseline = 0;
         const cv::Size text_size =
             cv::getTextSize(fps_text, cv::FONT_HERSHEY_SIMPLEX, 0.7, 2, &baseline);
-        cv::rectangle(image,
-                      {10, 10},
-                      {10 + text_size.width + 12, 10 + text_size.height + 12},
-                      {0, 0, 0},
-                      cv::FILLED);
-        cv::putText(image,
-                    fps_text,
-                    {16, 10 + text_size.height + 6},
-                    cv::FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    {0, 255, 255},
-                    2);
+        const int box_x1 = 10 + text_size.width + 12;
+        const int box_y1 = 10 + text_size.height + 12;
+        const cv::Point text_org(16, 10 + text_size.height + 6);
+        if (use_yuv) {
+            fillRectYuv(yuv_view, 10, 10, box_x1, box_y1, black);
+            drawTextYuv(yuv_view, fps_text, text_org, 0.7, 2, yellow);
+        } else {
+            cv::rectangle(image, {10, 10}, {box_x1, box_y1}, {0, 0, 0}, cv::FILLED);
+            cv::putText(image,
+                        fps_text,
+                        text_org,
+                        cv::FONT_HERSHEY_SIMPLEX,
+                        0.7,
+                        {0, 255, 255},
+                        2);
+        }
     }
 
     if (self->show_stats) {

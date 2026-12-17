@@ -101,6 +101,8 @@ H264_DECODER=v4l2h264dec ./run_pipeline
 H264_DECODER=avdec_h264 ./run_pipeline
 ```
 
+The `yolov8` element accepts `NV12`, `I420`, `NV21`, `YV12` and `BGR`. On the Pi hardware path the decoder output goes directly into `yolov8` (no `videoconvert` before the element): preprocessing converts YUV to normalized RGB directly into the model input tensor, and box/text/FPS overlays are drawn directly on the YUV planes. Only the display conversion after the element remains.
+
 ### GstShark debug
 
 Run with GstShark tracing enabled (writes CTF trace files and a readable trace log under `gstshark_logs/<timestamp>/`):
@@ -175,6 +177,8 @@ GST_PLUGIN_PATH=$(pwd)/gst-yolov8/build/src /usr/bin/gst-launch-1.0 \
 ```
 
 Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `nms-thres`, `draw`, `show-fps`, `async-infer`, `track`, `infer-interval`, `show-stats`.
+
+Supported input/output formats (in-place): `NV12`, `I420`, `NV21`, `YV12`, `BGR`. On Raspberry Pi, pipe `v4l2h264dec` directly into `yolov8` without an upstream `videoconvert` to avoid the YUV→BGR→RGB round trip; keep `videoconvert` only before the sink if needed.
 
 With `async-infer=true`, inference runs in a worker thread on the latest frame while frames pass through immediately; if inference is slower than the source (for example `device=CPU`), the video still renders at the source FPS (30 FPS) and bounding boxes update at the inference rate. Default is `async-infer=false` (synchronous, useful for benchmarks).
 

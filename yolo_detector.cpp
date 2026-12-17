@@ -22,6 +22,10 @@ std::vector<std::string> loadLabels(const std::string& path) {
     return labels;
 }
 
+inline float clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
 }
 
 YoloDetector::YoloDetector(const std::string& model_path,
@@ -57,16 +61,57 @@ YoloDetector::YoloDetector(const std::string& model_path,
     input_tensor_ = ov::Tensor(ov::element::f32, in_shape_);
 }
 
-void YoloDetector::preprocess(const cv::Mat& bgr, float& scale, int& pad_x, int& pad_y) {
-    scale = std::min(in_w_ / static_cast<float>(bgr.cols), in_h_ / static_cast<float>(bgr.rows));
-    const int nw = static_cast<int>(std::round(bgr.cols * scale));
-    const int nh = static_cast<int>(std::round(bgr.rows * scale));
+void YoloDetector::ensureYuvLuts(bool bt709, bool full_range) {
+    const int matrix = bt709 ? 1 : 0;
+    if (matrix == yuv_lut_matrix_ && full_range == yuv_lut_full_range_) {
+        return;
+    }
+    yuv_lut_matrix_ = matrix;
+    yuv_lut_full_range_ = full_range;
+
+    const float kr = bt709 ? 0.2126f : 0.299f;
+    const float kb = bt709 ? 0.0722f : 0.114f;
+    const float kg = 1.0f - kr - kb;
+
+    const float y_scale = full_range ? (1.0f / 255.0f) : (1.0f / 219.0f);
+    const float y_offset = full_range ? 0.0f : 16.0f;
+    const float c_scale = full_range ? (1.0f / 255.0f) : (1.0f / 224.0f);
+
+    const float rv = 2.0f * (1.0f - kr) * c_scale;
+    const float gu = -2.0f * kb * (1.0f - kb) / kg * c_scale;
+    const float gv = -2.0f * kr * (1.0f - kr) / kg * c_scale;
+    const float bu = 2.0f * (1.0f - kb) * c_scale;
+
+    for (int i = 0; i < 256; ++i) {
+        y_lut_[i] = (static_cast<float>(i) - y_offset) * y_scale;
+        const float c = static_cast<float>(i) - 128.0f;
+        rv_lut_[i] = c * rv;
+        gu_lut_[i] = c * gu;
+        gv_lut_[i] = c * gv;
+        bu_lut_[i] = c * bu;
+    }
+}
+
+void YoloDetector::preprocessBgr(const YoloFrame& frame,
+                                 float& scale,
+                                 int& pad_x,
+                                 int& pad_y) {
+    cv::Mat bgr(frame.height,
+                frame.width,
+                CV_8UC3,
+                const_cast<uint8_t*>(frame.data[0]),
+                frame.stride[0]);
+
+    scale = std::min(in_w_ / static_cast<float>(frame.width),
+                     in_h_ / static_cast<float>(frame.height));
+    const int nw = static_cast<int>(std::round(frame.width * scale));
+    const int nh = static_cast<int>(std::round(frame.height * scale));
     pad_x = (in_w_ - nw) / 2;
     pad_y = (in_h_ - nh) / 2;
 
     letterboxed_.setTo(cv::Scalar(114, 114, 114));
     const cv::Rect roi(pad_x, pad_y, nw, nh);
-    if (bgr.cols == nw && bgr.rows == nh) {
+    if (frame.width == nw && frame.height == nh) {
         bgr.copyTo(letterboxed_(roi));
     } else {
         cv::resize(bgr, letterboxed_(roi), {nw, nh});
@@ -93,14 +138,136 @@ void YoloDetector::preprocess(const cv::Mat& bgr, float& scale, int& pad_x, int&
     }
 }
 
+void YoloDetector::preprocessYuv(const YoloFrame& frame,
+                                 float& scale,
+                                 int& pad_x,
+                                 int& pad_y) {
+    const bool semi_planar =
+        frame.format == YoloPixelFormat::NV12 || frame.format == YoloPixelFormat::NV21;
+    const bool swap_uv =
+        frame.format == YoloPixelFormat::NV21 || frame.format == YoloPixelFormat::YV12;
+
+    scale = std::min(in_w_ / static_cast<float>(frame.width),
+                     in_h_ / static_cast<float>(frame.height));
+    const int nw = static_cast<int>(std::round(frame.width * scale));
+    const int nh = static_cast<int>(std::round(frame.height * scale));
+    pad_x = (in_w_ - nw) / 2;
+    pad_y = (in_h_ - nh) / 2;
+
+    cv::Mat src_y(frame.height,
+                  frame.width,
+                  CV_8UC1,
+                  const_cast<uint8_t*>(frame.data[0]),
+                  frame.stride[0]);
+    cv::resize(src_y, resized_y_, {nw, nh}, 0, 0, cv::INTER_LINEAR);
+
+    const int src_cw = (frame.width + 1) / 2;
+    const int src_ch = (frame.height + 1) / 2;
+    const int dst_cw = (nw + 1) / 2;
+    const int dst_ch = (nh + 1) / 2;
+
+    if (semi_planar) {
+        cv::Mat src_uv(src_ch,
+                       src_cw,
+                       CV_8UC2,
+                       const_cast<uint8_t*>(frame.data[1]),
+                       frame.stride[1]);
+        cv::resize(src_uv, resized_uv_, {dst_cw, dst_ch}, 0, 0, cv::INTER_LINEAR);
+    } else {
+        const uint8_t* u_data = swap_uv ? frame.data[2] : frame.data[1];
+        const uint8_t* v_data = swap_uv ? frame.data[1] : frame.data[2];
+        const size_t u_stride = swap_uv ? frame.stride[2] : frame.stride[1];
+        const size_t v_stride = swap_uv ? frame.stride[1] : frame.stride[2];
+        cv::Mat src_u(src_ch,
+                      src_cw,
+                      CV_8UC1,
+                      const_cast<uint8_t*>(u_data),
+                      u_stride);
+        cv::Mat src_v(src_ch,
+                      src_cw,
+                      CV_8UC1,
+                      const_cast<uint8_t*>(v_data),
+                      v_stride);
+        cv::resize(src_u, resized_u_, {dst_cw, dst_ch}, 0, 0, cv::INTER_LINEAR);
+        cv::resize(src_v, resized_v_, {dst_cw, dst_ch}, 0, 0, cv::INTER_LINEAR);
+    }
+
+    ensureYuvLuts(frame.bt709, frame.full_range);
+
+    const size_t plane = static_cast<size_t>(in_h_) * in_w_;
+    float* dst = input_tensor_.data<float>();
+    float* dst_r = dst;
+    float* dst_g = dst + plane;
+    float* dst_b = dst + 2 * plane;
+
+    constexpr float kPadNorm = 114.0f / 255.0f;
+    if (frame.width != last_yuv_width_ || frame.height != last_yuv_height_) {
+        std::fill(dst, dst + 3 * plane, kPadNorm);
+        last_yuv_width_ = frame.width;
+        last_yuv_height_ = frame.height;
+    }
+
+    for (int y = 0; y < nh; ++y) {
+        const uchar* y_row = resized_y_.ptr<uchar>(y);
+        const uchar* uv_row = semi_planar ? resized_uv_.ptr<uchar>(y >> 1) : nullptr;
+        const uchar* u_row = semi_planar ? nullptr : resized_u_.ptr<uchar>(y >> 1);
+        const uchar* v_row = semi_planar ? nullptr : resized_v_.ptr<uchar>(y >> 1);
+
+        const size_t dy = static_cast<size_t>(pad_y + y);
+        float* row_r = dst_r + dy * in_w_ + pad_x;
+        float* row_g = dst_g + dy * in_w_ + pad_x;
+        float* row_b = dst_b + dy * in_w_ + pad_x;
+
+        for (int x = 0; x < nw; ++x) {
+            const int Y = y_row[x];
+            int U;
+            int V;
+            if (semi_planar) {
+                const int idx = (x >> 1) * 2;
+                U = uv_row[idx + (swap_uv ? 1 : 0)];
+                V = uv_row[idx + (swap_uv ? 0 : 1)];
+            } else {
+                const int cx = x >> 1;
+                U = u_row[cx];
+                V = v_row[cx];
+            }
+
+            const float yv = y_lut_[Y];
+            row_r[x] = clamp01(yv + rv_lut_[V]);
+            row_g[x] = clamp01(yv + gu_lut_[U] + gv_lut_[V]);
+            row_b[x] = clamp01(yv + bu_lut_[U]);
+        }
+    }
+}
+
 std::vector<Detection> YoloDetector::detect(const cv::Mat& bgr) {
     if (bgr.empty()) {
+        return {};
+    }
+    if (bgr.type() != CV_8UC3) {
+        throw std::runtime_error("Expected CV_8UC3 BGR input");
+    }
+    YoloFrame frame;
+    frame.format = YoloPixelFormat::BGR;
+    frame.data[0] = bgr.data;
+    frame.stride[0] = bgr.step;
+    frame.width = bgr.cols;
+    frame.height = bgr.rows;
+    return detect(frame);
+}
+
+std::vector<Detection> YoloDetector::detect(const YoloFrame& frame) {
+    if (frame.width <= 0 || frame.height <= 0 || frame.data[0] == nullptr) {
         return {};
     }
 
     float scale;
     int pad_x, pad_y;
-    preprocess(bgr, scale, pad_x, pad_y);
+    if (frame.format == YoloPixelFormat::BGR) {
+        preprocessBgr(frame, scale, pad_x, pad_y);
+    } else {
+        preprocessYuv(frame, scale, pad_x, pad_y);
+    }
 
     request_.set_input_tensor(input_tensor_);
     request_.infer();
@@ -153,7 +320,7 @@ std::vector<Detection> YoloDetector::detect(const cv::Mat& bgr) {
         const float bh = h / scale;
 
         cv::Rect box(cvRound(x1), cvRound(y1), cvRound(bw), cvRound(bh));
-        box &= cv::Rect(0, 0, bgr.cols, bgr.rows);
+        box &= cv::Rect(0, 0, frame.width, frame.height);
         if (box.area() <= 0) {
             continue;
         }

@@ -78,8 +78,6 @@ exec "$GST_LAUNCH" -q \
     ! qtdemux name=demux demux.video_0 \
     ! h264parse \
     ! "$DECODER" \
-    ! videoconvert \
-    ! video/x-raw,format=BGR \
     ! yolov8 \
         model-path="$PROJECT_DIR/yolov8n_openvino_model/yolov8n.xml" \
         labels-path="$PROJECT_DIR/labels.txt" \

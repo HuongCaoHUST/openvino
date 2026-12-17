@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ $# -gt 1 ]]; then
+    echo "Usage: $(basename "$0") [video]" >&2
+    exit 1
+fi
+
+INPUT="${1:-$PROJECT_DIR/004.mp4}"
+if [[ ! -f "$INPUT" ]]; then
+    echo "Input video not found: $INPUT" >&2
+    exit 1
+fi
+
+if [[ -z "${OPENVINO_SETUP:-}" ]]; then
+    for candidate in \
+        /opt/intel/openvino_2025.2.0/setupvars.sh \
+        "$PROJECT_DIR"/openvino_toolkit_*/setupvars.sh \
+        /opt/intel/openvino_*/setupvars.sh; do
+        if [[ -f "$candidate" ]]; then
+            OPENVINO_SETUP="$candidate"
+            break
+        fi
+    done
+fi
+if [[ -z "${OPENVINO_SETUP:-}" || ! -f "$OPENVINO_SETUP" ]]; then
+    echo "OpenVINO setupvars.sh not found. Set OPENVINO_SETUP=/path/to/setupvars.sh" >&2
+    exit 1
+fi
+set +u
+source "$OPENVINO_SETUP" >/dev/null
+set -u
+
+PLUGIN_DIR="$PROJECT_DIR/gst-yolo26/build/src"
+if [[ ! -f "$PLUGIN_DIR/libgstyolo26.so" ]]; then
+    echo "GStreamer plugin not built: $PLUGIN_DIR/libgstyolo26.so" >&2
+    exit 1
+fi
+export GST_PLUGIN_PATH="$PLUGIN_DIR${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}"
+
+GST_LAUNCH="/usr/bin/gst-launch-1.0"
+if [[ ! -x "$GST_LAUNCH" ]]; then
+    GST_LAUNCH="$(command -v gst-launch-1.0)"
+fi
+
+GST_INSPECT="${GST_LAUNCH%gst-launch-1.0}gst-inspect-1.0"
+if [[ ! -x "$GST_INSPECT" ]]; then
+    GST_INSPECT="$(command -v gst-inspect-1.0 || true)"
+fi
+
+# Prefer the Raspberry Pi V4L2 hardware H.264 decoder when available.
+# Override with H264_DECODER=avdec_h264 or H264_DECODER=v4l2h264dec.
+DECODER="${H264_DECODER:-auto}"
+if [[ "$DECODER" == "auto" ]]; then
+    DECODER="avdec_h264"
+    if [[ -e /dev/video10 && -n "$GST_INSPECT" && -x "$GST_INSPECT" ]] &&
+        "$GST_INSPECT" v4l2h264dec >/dev/null 2>&1; then
+        DECODER="v4l2h264dec"
+    fi
+fi
+echo "[pipeline] H.264 decoder: $DECODER" >&2
+
+if [[ "${GSTSHARK:-0}" =~ ^(1|true|TRUE|yes|YES)$ ]]; then
+    SHARK_DIR="$PROJECT_DIR/gstshark_logs/$(date +%Y%m%d_%H%M%S)"
+    mkdir -p "$SHARK_DIR"
+    export GST_SHARK_LOCATION="$SHARK_DIR"
+    export GST_TRACERS="${GST_TRACERS:-cpuusage;proctime;framerate;interlatency;scheduletime;queuelevel}"
+    export GST_DEBUG="${GST_DEBUG:-GST_TRACER:7}"
+    export GST_DEBUG_FILE="$SHARK_DIR/gst_trace.log"
+    echo "[gstshark] logs: $SHARK_DIR"
+    echo "[gstshark] tracers: $GST_TRACERS"
+fi
+
+exec "$GST_LAUNCH" -q \
+    filesrc location="$INPUT" \
+    ! qtdemux name=demux demux.video_0 \
+    ! h264parse \
+    ! "$DECODER" \
+    ! yolo26 \
+        model-path="$PROJECT_DIR/yolo26n_openvino_model/yolo26n.xml" \
+        labels-path="$PROJECT_DIR/labels.txt" \
+        device=CPU \
+        conf-thres=0.25 \
+        draw=true \
+        show-fps=true \
+        async-infer=true \
+        track=true \
+        show-stats=true \
+    ! videoconvert \
+    ! waylandsink sync=true

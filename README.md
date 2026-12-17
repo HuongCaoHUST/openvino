@@ -94,15 +94,23 @@ Optionally pass another video file:
 OPENVINO_SETUP=/opt/intel/openvino_2025.2.0/setupvars.sh ./run_pipeline
 ```
 
-On Raspberry Pi 4B, `run_pipeline` automatically uses the V4L2 hardware H.264 decoder (`v4l2h264dec`, `/dev/video10`) when available, falling back to software `avdec_h264`. To force a decoder:
+On Raspberry Pi 4B, `run_pipeline` and `run_pipeline_yolo26` automatically use the V4L2 hardware H.264 decoder (`v4l2h264dec`, `/dev/video10`) when available, falling back to software `avdec_h264`. To force a decoder:
 
 ```bash
 H264_DECODER=v4l2h264dec ./run_pipeline
 H264_DECODER=avdec_h264 ./run_pipeline
+H264_DECODER=v4l2h264dec ./run_pipeline_yolo26
+H264_DECODER=avdec_h264 ./run_pipeline_yolo26
 ```
 
-The `yolov8` element accepts `NV12`, `I420`, `NV21`, `YV12` and `BGR`. On the Pi hardware path the decoder output goes directly into `yolov8` (no `videoconvert` before the element): preprocessing converts YUV to normalized RGB directly into the model input tensor, and box/text/FPS overlays are drawn directly on the YUV planes. Only the display conversion after the element remains.
+The `yolov8` and `yolo26` elements accept `NV12`, `I420`, `NV21`, `YV12` and `BGR`. On the Pi hardware path the decoder output goes directly into the element (no `videoconvert` before the element): preprocessing converts YUV to normalized RGB directly into the model input tensor, and box/text/FPS overlays are drawn directly on the YUV planes. Only the display conversion after the element remains.
 
+Run the same pipeline with the YOLO26 NMS-free element:
+
+```bash
+./run_pipeline_yolo26
+./run_pipeline_yolo26 bench/004_720p.mp4
+```
 ### GstShark debug
 
 Run with GstShark tracing enabled (writes CTF trace files and a readable trace log under `gstshark_logs/<timestamp>/`):
@@ -247,12 +255,87 @@ Recommendation: use `device=GPU` for real-time video. If GPU is unavailable, use
 
 Generated resized versions of `004.mp4` are in `bench/` (all 30 FPS, 510 frames, ~17 s). Measured with `device=GPU`, `waylandsink`/`fakesink sync=false`, single run per file (includes pipeline/model startup):
 
-| Video | Resolution | Time | Throughput |
-|---|---|---:|---:|
-| `bench/004_240p.mp4` | 426×240 | 8053 ms | ~63.3 FPS |
-| `bench/004_360p.mp4` | 640×360 | 7988 ms | ~63.8 FPS |
-| `bench/004_480p.mp4` | 854×480 | 8458 ms | ~60.3 FPS |
-| `bench/004_720p.mp4` | 1280×720 | 8419 ms | ~60.6 FPS |
-| `bench/004_1080p.mp4` | 1920×1080 | 9446 ms | ~54.0 FPS |
+| Video | Resolution | Model | Time | Throughput |
+|---|---|---:|---:|---:|
+| `bench/004_240p.mp4` | 426×240 | YOLOv8n | 8053 ms | ~63.3 FPS |
+| `bench/004_240p.mp4` | 426×240 | YOLO26n | 8728 ms | ~58.4 FPS |
+| `bench/004_360p.mp4` | 640×360 | YOLOv8n | 7988 ms | ~63.8 FPS |
+| `bench/004_360p.mp4` | 640×360 | YOLO26n | 8379 ms | ~60.9 FPS |
+| `bench/004_480p.mp4` | 854×480 | YOLOv8n | 8458 ms | ~60.3 FPS |
+| `bench/004_480p.mp4` | 854×480 | YOLO26n | 9066 ms | ~56.3 FPS |
+| `bench/004_720p.mp4` | 1280×720 | YOLOv8n | 8419 ms | ~60.6 FPS |
+| `bench/004_720p.mp4` | 1280×720 | YOLO26n | 9328 ms | ~54.7 FPS |
+| `bench/004_1080p.mp4` | 1920×1080 | YOLOv8n | 9446 ms | ~54.0 FPS |
+| `bench/004_1080p.mp4` | 1920×1080 | YOLO26n | 10337 ms | ~49.3 FPS |
 
 Resolution has a small effect on throughput because inference on the fixed 640×640 model input dominates; even 1080p runs well above the 30 FPS source rate.
+
+## YOLO26 GStreamer element (NMS-free)
+
+YOLO26 uses an end-to-end head (`end2end=true` by default), so its OpenVINO export outputs
+`[1, 300, 6]` rows of `[x1, y1, x2, y2, conf, class_id]` already selected by top-k.
+There is no NMS step and no `nms-thres` property; the element only filters by `conf-thres`.
+
+Export a YOLO26 model to OpenVINO:
+
+```bash
+python3 -c "from ultralytics import YOLO; YOLO('yolo26n.pt').export(format='openvino', imgsz=640, end2end=True)"
+```
+
+This creates `yolo26n_openvino_model/yolo26n.xml` (and `yolo26n_openvino_model/metadata.yaml`
+with `end2end: true`).
+
+### Build
+
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+meson setup gst-yolo26/build gst-yolo26
+meson compile -C gst-yolo26/build
+```
+
+### Inspect
+
+```bash
+GST_PLUGIN_PATH=$(pwd)/gst-yolo26/build/src /usr/bin/gst-inspect-1.0 yolo26
+```
+
+### Run
+
+Quick script (Wayland, CPU, `sync=true`, FPS overlay + OC-SORT tracking + 5-second stats on `004.mp4`):
+
+```bash
+./run_pipeline_yolo26
+./run_pipeline_yolo26 bench/004_720p.mp4
+```
+
+Image test:
+
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+GST_PLUGIN_PATH=$(pwd)/gst-yolo26/build/src /usr/bin/gst-launch-1.0 \
+  filesrc location=test.jpg ! jpegdec ! videoconvert ! video/x-raw,format=BGR \
+  ! yolo26 model-path=yolo26n_openvino_model/yolo26n.xml labels-path=labels.txt device=CPU \
+  ! videoconvert ! jpegenc ! filesink location=gst_yolo26_result.jpg
+```
+
+Video with async inference + OC-SORT tracking:
+
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+GST_PLUGIN_PATH=$(pwd)/gst-yolo26/build/src /usr/bin/gst-launch-1.0 \
+  filesrc location=004.mp4 ! qtdemux name=demux demux.video_0 ! h264parse ! avdec_h264 \
+  ! videoconvert ! video/x-raw,format=BGR \
+  ! yolo26 model-path=yolo26n_openvino_model/yolo26n.xml labels-path=labels.txt device=GPU \
+    conf-thres=0.25 draw=true show-fps=true async-infer=true track=true show-stats=true \
+  ! videoconvert ! waylandsink sync=true
+```
+
+Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `draw`, `show-fps`,
+`async-infer`, `track`, `infer-interval`, `show-stats`. The element also accepts models
+exported with `end2end=false` as a fallback, but the NMS-free `end2end=true` export is the
+intended/default path for YOLO26.
+
+Supported in-place formats: `NV12`, `I420`, `NV21`, `YV12`, `BGR`. On Raspberry Pi,
+`run_pipeline_yolo26` uses `v4l2h264dec` and pipes its `NV12/I420` output directly into
+`yolo26` without an upstream `videoconvert`; YUV→RGB preprocessing and overlay drawing are
+done directly from the YUV planes.

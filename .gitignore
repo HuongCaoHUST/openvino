@@ -6,6 +6,7 @@ result.jpg
 openvino_toolkit_*/
 .vscode/
 gst-yolov8/build/
+gst-yolo26/build/
 
 004_out.mp4
 bench/

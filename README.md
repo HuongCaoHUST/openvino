@@ -88,6 +88,13 @@ Optionally pass another video file:
 ./run_pipeline bench/004_720p.mp4
 ```
 
+Run the same pipeline with the YOLO26 NMS-free element:
+
+```bash
+./run_pipeline_yolo26
+./run_pipeline_yolo26 bench/004_720p.mp4
+```
+
 ### GstShark debug
 
 Run with GstShark tracing enabled (writes CTF trace files and a readable trace log under `gstshark_logs/<timestamp>/`):
@@ -239,3 +246,68 @@ Generated resized versions of `004.mp4` are in `bench/` (all 30 FPS, 510 frames,
 | `bench/004_1080p.mp4` | 1920×1080 | 9446 ms | ~54.0 FPS |
 
 Resolution has a small effect on throughput because inference on the fixed 640×640 model input dominates; even 1080p runs well above the 30 FPS source rate.
+
+## YOLO26 GStreamer element (NMS-free)
+
+YOLO26 uses an end-to-end head (`end2end=true` by default), so its OpenVINO export outputs
+`[1, 300, 6]` rows of `[x1, y1, x2, y2, conf, class_id]` already selected by top-k.
+There is no NMS step and no `nms-thres` property; the element only filters by `conf-thres`.
+
+Export a YOLO26 model to OpenVINO:
+
+```bash
+python3 -c "from ultralytics import YOLO; YOLO('yolo26n.pt').export(format='openvino', imgsz=640, end2end=True)"
+```
+
+This creates `yolo26n_openvino_model/yolo26n.xml` (and `yolo26n_openvino_model/metadata.yaml`
+with `end2end: true`).
+
+### Build
+
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+meson setup gst-yolo26/build gst-yolo26
+meson compile -C gst-yolo26/build
+```
+
+### Inspect
+
+```bash
+GST_PLUGIN_PATH=$(pwd)/gst-yolo26/build/src /usr/bin/gst-inspect-1.0 yolo26
+```
+
+### Run
+
+Quick script (Wayland, CPU, `sync=true`, FPS overlay + OC-SORT tracking + 5-second stats on `004.mp4`):
+
+```bash
+./run_pipeline_yolo26
+./run_pipeline_yolo26 bench/004_720p.mp4
+```
+
+Image test:
+
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+GST_PLUGIN_PATH=$(pwd)/gst-yolo26/build/src /usr/bin/gst-launch-1.0 \
+  filesrc location=test.jpg ! jpegdec ! videoconvert ! video/x-raw,format=BGR \
+  ! yolo26 model-path=yolo26n_openvino_model/yolo26n.xml labels-path=labels.txt device=CPU \
+  ! videoconvert ! jpegenc ! filesink location=gst_yolo26_result.jpg
+```
+
+Video with async inference + OC-SORT tracking:
+
+```bash
+source openvino_toolkit_ubuntu22_2026.5.1.*/setupvars.sh
+GST_PLUGIN_PATH=$(pwd)/gst-yolo26/build/src /usr/bin/gst-launch-1.0 \
+  filesrc location=004.mp4 ! qtdemux name=demux demux.video_0 ! h264parse ! avdec_h264 \
+  ! videoconvert ! video/x-raw,format=BGR \
+  ! yolo26 model-path=yolo26n_openvino_model/yolo26n.xml labels-path=labels.txt device=GPU \
+    conf-thres=0.25 draw=true show-fps=true async-infer=true track=true show-stats=true \
+  ! videoconvert ! waylandsink sync=true
+```
+
+Element properties: `model-path`, `device`, `labels-path`, `conf-thres`, `draw`, `show-fps`,
+`async-infer`, `track`, `infer-interval`, `show-stats`. The element also accepts models
+exported with `end2end=false` as a fallback, but the NMS-free `end2end=true` export is the
+intended/default path for YOLO26.

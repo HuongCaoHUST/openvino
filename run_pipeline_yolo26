@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ $# -gt 1 ]]; then
+    echo "Usage: $(basename "$0") [video]" >&2
+    exit 1
+fi
+
+INPUT="${1:-$PROJECT_DIR/004.mp4}"
+if [[ ! -f "$INPUT" ]]; then
+    echo "Input video not found: $INPUT" >&2
+    exit 1
+fi
+
+OPENVINO_SETUP="$(ls -1 "$PROJECT_DIR"/openvino_toolkit_*/setupvars.sh 2>/dev/null | head -n 1 || true)"
+if [[ -z "$OPENVINO_SETUP" ]]; then
+    echo "OpenVINO archive is not extracted in $PROJECT_DIR" >&2
+    exit 1
+fi
+set +u
+source "$OPENVINO_SETUP" >/dev/null
+set -u
+
+PLUGIN_DIR="$PROJECT_DIR/gst-yolo26/build/src"
+if [[ ! -f "$PLUGIN_DIR/libgstyolo26.so" ]]; then
+    echo "GStreamer plugin not built: $PLUGIN_DIR/libgstyolo26.so" >&2
+    exit 1
+fi
+export GST_PLUGIN_PATH="$PLUGIN_DIR${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}"
+
+GST_LAUNCH="/usr/bin/gst-launch-1.0"
+if [[ ! -x "$GST_LAUNCH" ]]; then
+    GST_LAUNCH="$(command -v gst-launch-1.0)"
+fi
+
+if [[ "${GSTSHARK:-0}" =~ ^(1|true|TRUE|yes|YES)$ ]]; then
+    SHARK_DIR="$PROJECT_DIR/gstshark_logs/$(date +%Y%m%d_%H%M%S)"
+    mkdir -p "$SHARK_DIR"
+    export GST_SHARK_LOCATION="$SHARK_DIR"
+    export GST_TRACERS="${GST_TRACERS:-cpuusage;proctime;framerate;interlatency;scheduletime;queuelevel}"
+    export GST_DEBUG="${GST_DEBUG:-GST_TRACER:7}"
+    export GST_DEBUG_FILE="$SHARK_DIR/gst_trace.log"
+    echo "[gstshark] logs: $SHARK_DIR"
+    echo "[gstshark] tracers: $GST_TRACERS"
+fi
+
+exec "$GST_LAUNCH" -q \
+    filesrc location="$INPUT" \
+    ! qtdemux name=demux demux.video_0 \
+    ! h264parse \
+    ! avdec_h264 \
+    ! videoconvert \
+    ! video/x-raw,format=BGR \
+    ! yolo26 \
+        model-path="$PROJECT_DIR/yolo26n_openvino_model/yolo26n.xml" \
+        labels-path="$PROJECT_DIR/labels.txt" \
+        device=CPU \
+        conf-thres=0.25 \
+        draw=true \
+        show-fps=true \
+        async-infer=true \
+        track=true \
+        show-stats=true \
+    ! videoconvert \
+    ! waylandsink sync=true

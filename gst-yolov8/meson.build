@@ -6,10 +6,11 @@ plugins_install_dir = join_paths(get_option('libdir'), 'gstreamer-1.0')
 gst_version = meson.project_version()
 api_version = '1.0'
 
-gst_dep = dependency('gstreamer-1.0', version : '>=1.20', required : true)
-gstbase_dep = dependency('gstreamer-base-1.0', version : '>=1.20', required : true)
-gstvideo_dep = dependency('gstreamer-video-1.0', version : '>=1.20', required : true)
+gst_dep = dependency('gstreamer-1.0', version : '>=1.18', required : true)
+gstbase_dep = dependency('gstreamer-base-1.0', version : '>=1.18', required : true)
+gstvideo_dep = dependency('gstreamer-video-1.0', version : '>=1.18', required : true)
 openvino_dep = dependency('OpenVINO', method : 'cmake', modules : ['openvino::runtime'], required : true)
 opencv_dep = dependency('opencv4', required : true)
+thread_dep = dependency('threads', required : true)
 
 subdir('src')

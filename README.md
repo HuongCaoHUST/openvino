@@ -88,6 +88,12 @@ Optionally pass another video file:
 ./run_pipeline bench/004_720p.mp4
 ```
 
+`run_pipeline` auto-detects OpenVINO from `/opt/intel/openvino_2025.2.0/setupvars.sh`, an extracted `openvino_toolkit_*/setupvars.sh` in the project, or `/opt/intel/openvino_*/setupvars.sh`. To force a specific installation:
+
+```bash
+OPENVINO_SETUP=/opt/intel/openvino_2025.2.0/setupvars.sh ./run_pipeline
+```
+
 ### GstShark debug
 
 Run with GstShark tracing enabled (writes CTF trace files and a readable trace log under `gstshark_logs/<timestamp>/`):

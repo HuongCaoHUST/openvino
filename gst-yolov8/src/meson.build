@@ -19,7 +19,7 @@ gst_yolov8 = shared_library('gstyolov8',
   plugin_sources,
   cpp_args : plugin_c_args,
   include_directories : include_directories('../..'),
-  dependencies : [gst_dep, gstbase_dep, gstvideo_dep, openvino_dep, opencv_dep],
+  dependencies : [gst_dep, gstbase_dep, gstvideo_dep, openvino_dep, opencv_dep, thread_dep],
   install : true,
   install_dir : plugins_install_dir,
 )

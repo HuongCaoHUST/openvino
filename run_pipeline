@@ -14,9 +14,19 @@ if [[ ! -f "$INPUT" ]]; then
     exit 1
 fi
 
-OPENVINO_SETUP="$(ls -1 "$PROJECT_DIR"/openvino_toolkit_*/setupvars.sh 2>/dev/null | head -n 1 || true)"
-if [[ -z "$OPENVINO_SETUP" ]]; then
-    echo "OpenVINO archive is not extracted in $PROJECT_DIR" >&2
+if [[ -z "${OPENVINO_SETUP:-}" ]]; then
+    for candidate in \
+        /opt/intel/openvino_2025.2.0/setupvars.sh \
+        "$PROJECT_DIR"/openvino_toolkit_*/setupvars.sh \
+        /opt/intel/openvino_*/setupvars.sh; do
+        if [[ -f "$candidate" ]]; then
+            OPENVINO_SETUP="$candidate"
+            break
+        fi
+    done
+fi
+if [[ -z "${OPENVINO_SETUP:-}" || ! -f "$OPENVINO_SETUP" ]]; then
+    echo "OpenVINO setupvars.sh not found. Set OPENVINO_SETUP=/path/to/setupvars.sh" >&2
     exit 1
 fi
 set +u

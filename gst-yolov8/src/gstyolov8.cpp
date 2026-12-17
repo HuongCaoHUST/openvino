@@ -181,8 +181,6 @@ static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE(
 #define gst_yolov8_parent_class parent_class
 G_DEFINE_TYPE(GstYolov8, gst_yolov8, GST_TYPE_BASE_TRANSFORM);
 
-GST_ELEMENT_REGISTER_DEFINE(yolov8, "yolov8", GST_RANK_NONE, GST_TYPE_YOLOV8);
-
 static void gst_yolov8_set_property(GObject* object,
                                     guint prop_id,
                                     const GValue* value,
@@ -735,7 +733,7 @@ static GstFlowReturn gst_yolov8_transform_ip(GstBaseTransform* base, GstBuffer* 
 }
 
 static gboolean plugin_init(GstPlugin* plugin) {
-    return GST_ELEMENT_REGISTER(yolov8, plugin);
+    return gst_element_register(plugin, "yolov8", GST_RANK_NONE, GST_TYPE_YOLOV8);
 }
 
 GST_PLUGIN_DEFINE(GST_VERSION_MAJOR,

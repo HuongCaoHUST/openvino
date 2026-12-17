@@ -237,13 +237,18 @@ Recommendation: use `device=GPU` for real-time video. If GPU is unavailable, use
 
 Generated resized versions of `004.mp4` are in `bench/` (all 30 FPS, 510 frames, ~17 s). Measured with `device=GPU`, `waylandsink`/`fakesink sync=false`, single run per file (includes pipeline/model startup):
 
-| Video | Resolution | Time | Throughput |
-|---|---|---:|---:|
-| `bench/004_240p.mp4` | 426×240 | 8053 ms | ~63.3 FPS |
-| `bench/004_360p.mp4` | 640×360 | 7988 ms | ~63.8 FPS |
-| `bench/004_480p.mp4` | 854×480 | 8458 ms | ~60.3 FPS |
-| `bench/004_720p.mp4` | 1280×720 | 8419 ms | ~60.6 FPS |
-| `bench/004_1080p.mp4` | 1920×1080 | 9446 ms | ~54.0 FPS |
+| Video | Resolution | Model | Time | Throughput |
+|---|---|---:|---:|---:|
+| `bench/004_240p.mp4` | 426×240 | YOLOv8n | 8053 ms | ~63.3 FPS |
+| `bench/004_240p.mp4` | 426×240 | YOLO26n | 8728 ms | ~58.4 FPS |
+| `bench/004_360p.mp4` | 640×360 | YOLOv8n | 7988 ms | ~63.8 FPS |
+| `bench/004_360p.mp4` | 640×360 | YOLO26n | 8379 ms | ~60.9 FPS |
+| `bench/004_480p.mp4` | 854×480 | YOLOv8n | 8458 ms | ~60.3 FPS |
+| `bench/004_480p.mp4` | 854×480 | YOLO26n | 9066 ms | ~56.3 FPS |
+| `bench/004_720p.mp4` | 1280×720 | YOLOv8n | 8419 ms | ~60.6 FPS |
+| `bench/004_720p.mp4` | 1280×720 | YOLO26n | 9328 ms | ~54.7 FPS |
+| `bench/004_1080p.mp4` | 1920×1080 | YOLOv8n | 9446 ms | ~54.0 FPS |
+| `bench/004_1080p.mp4` | 1920×1080 | YOLO26n | 10337 ms | ~49.3 FPS |
 
 Resolution has a small effect on throughput because inference on the fixed 640×640 model input dominates; even 1080p runs well above the 30 FPS source rate.
 
